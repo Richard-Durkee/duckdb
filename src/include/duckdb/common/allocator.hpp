@@ -217,6 +217,8 @@ private:
 //! other blocks to make space in memory.
 //! Note that there is a cost to doing so (several atomic operations will be performed on allocation/free).
 //! As such this class should be used primarily for larger allocations.
+//! An allocation must be freed through the allocator that made it: release builds do not detect misuse.
+//! Allocations are aligned to 16 bytes.
 class BufferAllocator : public Allocator {
 	friend class StandardBufferManager;
 	friend class HugeAllocation;
@@ -224,13 +226,16 @@ class BufferAllocator : public Allocator {
 public:
 	//! Allocate with a huge-page hint, retaining the matching release path.
 	DUCKDB_API HugeAllocation AllocateHuge(idx_t size);
+	//! While an account is installed this allocator is bound to it: do not keep it past the query, or its
+	//! allocations are charged to whichever query holds it next.
 	DUCKDB_API static BufferAllocator &Get(ClientContext &context);
+	//! See Get(ClientContext &)
 	DUCKDB_API static BufferAllocator &Get(Context &context);
 	DUCKDB_API static BufferAllocator &Get(DatabaseInstance &db);
 	DUCKDB_API static BufferAllocator &Get(AttachedDatabase &db);
 
 private:
-	explicit BufferAllocator(StandardBufferManager &manager);
+	explicit BufferAllocator(StandardBufferManager &manager, bool account_bound = false);
 };
 
 } // namespace duckdb

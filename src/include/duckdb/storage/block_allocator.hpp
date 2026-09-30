@@ -71,6 +71,11 @@ public:
 	static BlockAllocator &Get(DatabaseInstance &db);
 	static BlockAllocator &Get(AttachedDatabase &db);
 
+	//! The size of the blocks the fixed pool serves
+	idx_t GetBlockSize() const {
+		return block_size;
+	}
+
 	//! Control new pool allocations without changing ownership of existing blocks.
 	void SetEnabled(bool enabled);
 	bool IsEnabled() const;

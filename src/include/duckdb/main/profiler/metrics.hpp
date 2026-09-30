@@ -22,6 +22,20 @@ struct MetricQueryCPUTime {
 	static constexpr const char *Unit = "seconds";
 	static constexpr const char *TypeStr = "double";
 };
+struct MetricQueryMemoryUsage {
+	using METRIC_TYPE = uint64_t;
+	static constexpr const char *Name = "query.memory_usage";
+	static constexpr const char *Description = "Memory the query currently holds in blocks and allocations made through the buffer manager while it was profiled. It is only measured for a query that is profiled and tracks this metric or query.peak_memory, and not if another account was installed through the C++ API when the query started or while it ran. The account is installed when execution starts, so allocations made while the query is bound, planned and optimized are not attributed to it. Blocks created before profiling started, such as persistent table blocks, and reservations that are not backed by a block or an allocation are not attributed either. The final profile reads it after the executor released its blocks, so it is usually 0 there: use query.peak_memory for a finished query. A materialized result is held outside the query's account and not attributed. A block that outlives the query keeps being charged to the account of the query that created it";
+	static constexpr const char *Unit = "bytes";
+	static constexpr const char *TypeStr = "uint64";
+};
+struct MetricQueryPeakMemory {
+	using METRIC_TYPE = uint64_t;
+	static constexpr const char *Name = "query.peak_memory";
+	static constexpr const char *Description = "Peak of the memory the query held in blocks and allocations made through the buffer manager while it was profiled, with the same attribution and tracking as memory_usage. The peak is accurate to about 2 MB, so a query that held less than that can report 0";
+	static constexpr const char *Unit = "bytes";
+	static constexpr const char *TypeStr = "uint64";
+};
 struct MetricQuerySQL {
 	using METRIC_TYPE = string;
 	static constexpr const char *Name = "query.sql";
@@ -371,7 +385,7 @@ struct MetricPhysicalPlannerTotalTime {
 template <class... METRICS>
 struct MetricList {};
 
-// The metrics marked "live": they can be read while the query runs
+// The metrics marked "live": they can be read while the query runs. A profiled query also lists its memory metrics
 using LiveMetrics = MetricList<MetricSystemTotalBytesSpilled, MetricSystemTotalMemoryAllocated, MetricIOTotalBytesRead, MetricIOTotalBytesWritten, MetricIOTotalReadOperations, MetricIOTotalReadTime, MetricIOTotalWriteOperations, MetricIOTotalWriteTime>;
 
 } // namespace duckdb

@@ -20,6 +20,7 @@ namespace duckdb {
 
 class BlockManager;
 class BufferPool;
+class LargeAllocationAccounts;
 class TemporaryMemoryManager;
 class DatabaseInstance;
 class TemporaryDirectoryHandle;
@@ -44,10 +45,13 @@ public:
 
 	//! Registers a transient memory buffer.
 	shared_ptr<BlockHandle> RegisterTransientMemory(const idx_t size, BlockManager &block_manager) final;
+	shared_ptr<BlockHandle> RegisterTransientMemory(Context &context, const idx_t size,
+	                                                BlockManager &block_manager) final;
 	//! Registers an in-memory buffer that cannot be unloaded until it is destroyed.
 	//! This buffer can be small (smaller than the block size of the temporary block manager).
 	//! Unpin and Pin are NOPs on this block of memory.
 	shared_ptr<BlockHandle> RegisterSmallMemory(MemoryTag tag, const idx_t size) final;
+	shared_ptr<BlockHandle> RegisterSmallMemory(Context &context, MemoryTag tag, const idx_t size) final;
 
 	idx_t GetUsedMemory() const final;
 	idx_t GetMaxMemory() const final;
@@ -64,6 +68,10 @@ public:
 	DUCKDB_API shared_ptr<BlockHandle> AllocateTemporaryMemory(MemoryTag tag, idx_t block_size,
 	                                                           bool can_destroy = true) final;
 	DUCKDB_API shared_ptr<BlockHandle> AllocateMemory(MemoryTag tag, BlockManager *block_manager,
+	                                                  bool can_destroy = true) final;
+	DUCKDB_API shared_ptr<BlockHandle> AllocateTemporaryMemory(Context &context, MemoryTag tag, idx_t block_size,
+	                                                           bool can_destroy = true) final;
+	DUCKDB_API shared_ptr<BlockHandle> AllocateMemory(Context &context, MemoryTag tag, BlockManager *block_manager,
 	                                                  bool can_destroy = true) final;
 	DUCKDB_API BufferHandle Allocate(MemoryTag tag, idx_t block_size, bool can_destroy = true) final;
 	DUCKDB_API BufferHandle Allocate(MemoryTag tag, BlockManager *block_manager, bool can_destroy = true) final;
@@ -98,6 +106,15 @@ public:
 	void SetTemporaryDirectory(const string &new_dir) final;
 
 	DUCKDB_API BufferAllocator &GetBufferAllocator() final;
+	DUCKDB_API optional_ptr<BufferAllocator> AcquireBufferAllocator(shared_ptr<MemoryAccount> account) final;
+	DUCKDB_API void ReleaseBufferAllocator(BufferAllocator &allocator) final;
+	//! The number of account-bound buffer allocators ever created (released ones are reused); used by tests
+	DUCKDB_API idx_t GetAccountAllocatorCount();
+	LargeAllocationAccounts &GetLargeAllocationAccounts();
+	//! The number of large allocations made through account-bound allocators that are not freed yet; used by tests
+	DUCKDB_API idx_t GetLargeAllocationCount();
+	//! The shard of the large-allocation table that holds the pointer, below 16
+	DUCKDB_API static idx_t GetLargeAllocationShard(const_data_ptr_t pointer);
 
 	const DatabaseInstance &GetDatabase() const override {
 		return db;
@@ -120,6 +137,10 @@ protected:
 	template <typename... ARGS>
 	TempBufferPoolReservation EvictBlocksOrThrow(Context &context, MemoryTag tag, idx_t memory_delta,
 	                                             unique_ptr<FileBuffer> *buffer, const ARGS &...);
+	//! Same, but the reservation is not charged to the memory account of the context
+	template <typename... ARGS>
+	TempBufferPoolReservation EvictBlocksUntrackedOrThrow(Context &context, MemoryTag tag, idx_t memory_delta,
+	                                                      unique_ptr<FileBuffer> *buffer, const ARGS &...);
 
 	//! Register an in-memory buffer of arbitrary size, as long as it is >= BLOCK_SIZE. can_destroy signifies whether or
 	//! not the buffer can be destroyed instead of evicted,
@@ -209,6 +230,13 @@ protected:
 	unique_ptr<BlockManager> temp_block_manager;
 	//! Temporary evicted memory data per tag
 	atomic<CheckedInteger<idx_t, InternalException>> evicted_data_per_tag[MEMORY_TAG_COUNT];
+	//! Buffer allocators bound to a memory account, kept for the database's lifetime. A released allocator is reused
+	//! right away: what it allocated carries its account. Their number is bounded by the queries profiled at once
+	mutex account_allocator_lock;
+	vector<unique_ptr<BufferAllocator>> account_allocators;
+	vector<reference<BufferAllocator>> free_account_allocators;
+	//! The accounts of the large allocations made through account-bound allocators
+	unique_ptr<LargeAllocationAccounts> large_allocation_accounts;
 };
 
 } // namespace duckdb

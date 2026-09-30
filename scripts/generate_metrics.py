@@ -112,7 +112,7 @@ def generate_header(data: dict) -> str:
         "template <class... METRICS>",
         "struct MetricList {};",
         "",
-        '// The metrics marked "live": they can be read while the query runs',
+        '// The metrics marked "live": they can be read while the query runs. A profiled query also lists its memory metrics',
         f"using LiveMetrics = MetricList<{', '.join(live_metrics)}>;",
         "",
         "} // namespace duckdb",

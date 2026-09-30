@@ -4,6 +4,9 @@
 #include "duckdb/common/enums/memory_tag.hpp"
 #include "duckdb/common/enums/storage_block_prefetch.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/array.hpp"
+#include "duckdb/common/unordered_map.hpp"
+#include "duckdb/storage/buffer/memory_account.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/query_profiler.hpp"
@@ -35,17 +38,123 @@ static void WriteGarbageIntoBuffer(BlockHandle &block) {
 }
 #endif
 
+//! The memory accounts of the large allocations of account-bound allocators. A header in front of a large allocation
+//! would push its size out of the block allocator's pools and shift the alignment of what the pools return, so
+//! these allocations carry no header and their account is found by pointer instead
+class LargeAllocationAccounts {
+public:
+	void Add(data_ptr_t pointer, shared_ptr<MemoryAccount> account) {
+		auto &shard = GetShard(pointer);
+		lock_guard<mutex> guard(shard.lock);
+		// an entry that is still there means the allocation was freed through another allocator
+		D_ASSERT(shard.accounts.find(pointer) == shard.accounts.end());
+		shard.accounts[pointer] = std::move(account);
+	}
+	bool Contains(data_ptr_t pointer) {
+		auto &shard = GetShard(pointer);
+		lock_guard<mutex> guard(shard.lock);
+		return shard.accounts.find(pointer) != shard.accounts.end();
+	}
+	//! The number of large allocations that have an account
+	idx_t Size() {
+		idx_t result = 0;
+		for (auto &shard : shards) {
+			lock_guard<mutex> guard(shard.lock);
+			result += shard.accounts.size();
+		}
+		return result;
+	}
+	static idx_t ShardIndex(const_data_ptr_t pointer) {
+		const auto hash = (reinterpret_cast<uintptr_t>(pointer) >> 12) * 0x9E3779B97F4A7C15ULL;
+		return hash >> (64 - SHARD_BITS);
+	}
+	//! Removes and returns the account of the allocation, nullptr if it has none
+	shared_ptr<MemoryAccount> Remove(data_ptr_t pointer) {
+		auto &shard = GetShard(pointer);
+		lock_guard<mutex> guard(shard.lock);
+		auto entry = shard.accounts.find(pointer);
+		if (entry == shard.accounts.end()) {
+			return nullptr;
+		}
+		auto result = std::move(entry->second);
+		shard.accounts.erase(entry);
+		return result;
+	}
+
+private:
+	static constexpr idx_t SHARD_BITS = 4;
+	static constexpr idx_t SHARD_COUNT = 1 << SHARD_BITS;
+	struct alignas(64) Shard {
+		mutex lock;
+		//! The buckets never shrink
+		unordered_map<data_ptr_t, shared_ptr<MemoryAccount>> accounts;
+	};
+
+	//! Pointers of the block pool are multiples of the block size apart, so the low bits cannot pick the shard: hash
+	Shard &GetShard(data_ptr_t pointer) {
+		return shards[ShardIndex(pointer)];
+	}
+
+	array<Shard, SHARD_COUNT> shards;
+};
+
+idx_t StandardBufferManager::GetLargeAllocationShard(const_data_ptr_t pointer) {
+	return LargeAllocationAccounts::ShardIndex(pointer);
+}
+
+//! The header in front of each small allocation made by an account-bound allocator
+static constexpr idx_t ACCOUNT_HEADER_SIZE = 16;
+static_assert(sizeof(shared_ptr<MemoryAccount>) <= ACCOUNT_HEADER_SIZE, "the account header must hold a shared_ptr");
+
+static shared_ptr<MemoryAccount> &AccountHeader(data_ptr_t base) {
+	return *reinterpret_cast<shared_ptr<MemoryAccount> *>(base);
+}
+
 struct BufferAllocatorData : PrivateAllocatorData {
-	explicit BufferAllocatorData(StandardBufferManager &manager) : manager(manager) {
+	explicit BufferAllocatorData(StandardBufferManager &manager, bool account_bound = false)
+	    : manager(manager), account_bound(account_bound) {
 	}
 
 	StandardBufferManager &manager;
+	//! A bound allocator charges `account`, and remembers each allocation's account (header or table) for its free
+	const bool account_bound;
+	mutex account_lock;
+	shared_ptr<MemoryAccount> account;
+
+	shared_ptr<MemoryAccount> GetAccount() {
+		lock_guard<mutex> guard(account_lock);
+		return account;
+	}
+	void SetAccount(shared_ptr<MemoryAccount> new_account) {
+		lock_guard<mutex> guard(account_lock);
+		account = std::move(new_account);
+	}
+	//! Small allocations carry a header, large ones are looked up by pointer
+	bool UsesHeader(idx_t size) const {
+		return size + ACCOUNT_HEADER_SIZE <= BlockAllocator::Get(manager.db).GetBlockSize();
+	}
+	//! Charges a large allocation to the current account, and remembers the account for its free
+	void AddLarge(data_ptr_t pointer, idx_t size) {
+		auto current = GetAccount();
+		if (!current) {
+			return;
+		}
+		manager.GetLargeAllocationAccounts().Add(pointer, current);
+		current->Update(UnsafeNumericCast<int64_t>(size));
+	}
 
 	TempBufferPoolReservation Reserve(idx_t size);
 	void Release(idx_t size);
 	data_ptr_t Allocate(idx_t size);
 	void Free(data_ptr_t pointer, idx_t size);
+	//! Frees an allocation made by AllocateHuge
+	void FreeHuge(data_ptr_t pointer, idx_t size);
 	data_ptr_t Reallocate(data_ptr_t pointer, idx_t old_size, idx_t size);
+
+private:
+	data_ptr_t AllocateWithAccount(idx_t size);
+	void FreeWithAccount(data_ptr_t pointer, idx_t size);
+	data_ptr_t ReallocateWithAccount(data_ptr_t pointer, idx_t old_size, idx_t size);
 };
 
 unique_ptr<FileBuffer> StandardBufferManager::ConstructManagedBuffer(idx_t size, idx_t block_header_size,
@@ -77,6 +186,7 @@ void StandardBufferManager::SetTemporaryDirectory(const string &new_dir) {
 
 StandardBufferManager::StandardBufferManager(DatabaseInstance &db, string tmp)
     : BufferManager(), db(db), buffer_pool(db.GetBufferPool()), temporary_id(MAXIMUM_BLOCK), buffer_allocator(*this) {
+	large_allocation_accounts = make_uniq<LargeAllocationAccounts>();
 	temp_block_manager =
 	    make_uniq<InMemoryBlockManager>(*this, DEFAULT_BLOCK_ALLOC_SIZE, DEFAULT_BLOCK_HEADER_STORAGE_SIZE);
 	temporary_directory.path = std::move(tmp);
@@ -133,9 +243,9 @@ idx_t StandardBufferManager::GetOperatorMemoryLimit() const {
 }
 
 template <typename... ARGS>
-TempBufferPoolReservation StandardBufferManager::EvictBlocksOrThrow(Context &context, MemoryTag tag, idx_t memory_delta,
-                                                                    unique_ptr<FileBuffer> *buffer,
-                                                                    const ARGS &...args) {
+TempBufferPoolReservation
+StandardBufferManager::EvictBlocksUntrackedOrThrow(Context &context, MemoryTag tag, idx_t memory_delta,
+                                                   unique_ptr<FileBuffer> *buffer, const ARGS &...args) {
 	auto r = buffer_pool.EvictBlocks(context, tag, memory_delta, buffer_pool.maximum_memory, buffer);
 	if (!r.success) {
 		string extra_text = StringUtil::Format(" (%s/%s used)", StringUtil::BytesToHumanReadableString(GetUsedMemory()),
@@ -146,23 +256,43 @@ TempBufferPoolReservation StandardBufferManager::EvictBlocksOrThrow(Context &con
 	return std::move(r.reservation);
 }
 
+template <typename... ARGS>
+TempBufferPoolReservation StandardBufferManager::EvictBlocksOrThrow(Context &context, MemoryTag tag, idx_t memory_delta,
+                                                                    unique_ptr<FileBuffer> *buffer,
+                                                                    const ARGS &...args) {
+	auto reservation = EvictBlocksUntrackedOrThrow(context, tag, memory_delta, buffer, args...);
+	if (auto account = context.GetMemoryAccountRef()) {
+		reservation.SetAccount(std::move(account));
+	}
+	return reservation;
+}
+
 shared_ptr<BlockHandle> StandardBufferManager::RegisterTransientMemory(const idx_t size, BlockManager &block_manager) {
+	return RegisterTransientMemory(db.GetContext(), size, block_manager);
+}
+
+shared_ptr<BlockHandle> StandardBufferManager::RegisterTransientMemory(Context &context, const idx_t size,
+                                                                       BlockManager &block_manager) {
 	D_ASSERT(size <= block_manager.GetBlockSize());
 
 	// This comparison is the reason behind passing block_size through transient memory creation.
 	// Otherwise, any non-default block size would register as small memory, causing problems when
 	// trying to convert that memory to consistent blocks later on.
 	if (size < block_manager.GetBlockSize()) {
-		return RegisterSmallMemory(MemoryTag::IN_MEMORY_TABLE, size);
+		return RegisterSmallMemory(context, MemoryTag::IN_MEMORY_TABLE, size);
 	}
 
-	auto buffer_handle = Allocate(MemoryTag::IN_MEMORY_TABLE, &block_manager, false);
+	auto buffer_handle = Allocate(context, MemoryTag::IN_MEMORY_TABLE, &block_manager, false);
 	return buffer_handle.GetBlockHandle();
 }
 
 shared_ptr<BlockHandle> StandardBufferManager::RegisterSmallMemory(MemoryTag tag, const idx_t size) {
+	return RegisterSmallMemory(db.GetContext(), tag, size);
+}
+
+shared_ptr<BlockHandle> StandardBufferManager::RegisterSmallMemory(Context &context, MemoryTag tag, const idx_t size) {
 	D_ASSERT(size < GetBlockSize());
-	auto reservation = EvictBlocksOrThrow(db.GetContext(), tag, size, nullptr, "could not allocate block of size %s%s",
+	auto reservation = EvictBlocksOrThrow(context, tag, size, nullptr, "could not allocate block of size %s%s",
 	                                      StringUtil::BytesToHumanReadableString(size));
 
 	auto buffer = ConstructManagedBuffer(size, DEFAULT_BLOCK_HEADER_STORAGE_SIZE, nullptr, FileBufferType::TINY_BUFFER);
@@ -205,9 +335,20 @@ shared_ptr<BlockHandle> StandardBufferManager::AllocateTemporaryMemory(MemoryTag
 	return RegisterMemory(tag, block_size, Storage::DEFAULT_BLOCK_HEADER_SIZE, can_destroy);
 }
 
+shared_ptr<BlockHandle> StandardBufferManager::AllocateTemporaryMemory(Context &context, MemoryTag tag,
+                                                                       idx_t block_size, bool can_destroy) {
+	return RegisterMemory(tag, block_size, Storage::DEFAULT_BLOCK_HEADER_SIZE, can_destroy, context);
+}
+
 shared_ptr<BlockHandle> StandardBufferManager::AllocateMemory(MemoryTag tag, BlockManager *block_manager,
                                                               bool can_destroy) {
 	return RegisterMemory(tag, block_manager->GetBlockSize(), block_manager->GetBlockHeaderSize(), can_destroy);
+}
+
+shared_ptr<BlockHandle> StandardBufferManager::AllocateMemory(Context &context, MemoryTag tag,
+                                                              BlockManager *block_manager, bool can_destroy) {
+	return RegisterMemory(tag, block_manager->GetBlockSize(), block_manager->GetBlockHeaderSize(), can_destroy,
+	                      context);
 }
 
 BufferHandle StandardBufferManager::Allocate(MemoryTag tag, BlockManager *block_manager, bool can_destroy) {
@@ -402,10 +543,11 @@ BufferHandle StandardBufferManager::Pin(Context &context, shared_ptr<BlockHandle
 	}
 
 	// evict blocks until we have space for the current block
+	// the bytes belong to the account of the block, if it has one, not to the query that loads it: see Replace
 	unique_ptr<FileBuffer> reusable_buffer;
-	auto reservation =
-	    EvictBlocksOrThrow(context, block_memory.GetMemoryTag(), required_memory, &reusable_buffer,
-	                       "failed to pin block of size %s%s", StringUtil::BytesToHumanReadableString(required_memory));
+	auto reservation = EvictBlocksUntrackedOrThrow(context, block_memory.GetMemoryTag(), required_memory,
+	                                               &reusable_buffer, "failed to pin block of size %s%s",
+	                                               StringUtil::BytesToHumanReadableString(required_memory));
 
 	// lock the handle again and repeat the check (in case anybody loaded in the meantime)
 	auto lock = block_memory.GetLock();
@@ -423,7 +565,7 @@ BufferHandle StandardBufferManager::Pin(Context &context, shared_ptr<BlockHandle
 			return buf; // Buffer was destroyed (e.g., due to DestroyBufferUpon::Eviction)
 		}
 		auto &memory_charge = block_memory.GetMemoryCharge(lock);
-		memory_charge = std::move(reservation);
+		memory_charge.Replace(std::move(reservation));
 		// in the case of a variable sized block, the buffer may be smaller than a full block.
 		int64_t delta = NumericCast<int64_t>(block_memory.GetBuffer(lock)->AllocSize()) -
 		                NumericCast<int64_t>(block_memory.GetMemoryUsage());
@@ -823,9 +965,9 @@ void StandardBufferManager::FreeReservedMemory(idx_t size) {
 // Buffer Allocator
 //===--------------------------------------------------------------------===//
 TempBufferPoolReservation BufferAllocatorData::Reserve(idx_t size) {
-	return manager.EvictBlocksOrThrow(manager.GetDatabase().GetContext(), MemoryTag::ALLOCATOR, size, nullptr,
-	                                  "failed to allocate data of size %s%s",
-	                                  StringUtil::BytesToHumanReadableString(size));
+	return manager.EvictBlocksUntrackedOrThrow(manager.GetDatabase().GetContext(), MemoryTag::ALLOCATOR, size, nullptr,
+	                                           "failed to allocate data of size %s%s",
+	                                           StringUtil::BytesToHumanReadableString(size));
 }
 
 void BufferAllocatorData::Release(idx_t size) {
@@ -835,6 +977,9 @@ void BufferAllocatorData::Release(idx_t size) {
 }
 
 data_ptr_t BufferAllocatorData::Allocate(idx_t size) {
+	if (account_bound) {
+		return AllocateWithAccount(size);
+	}
 	auto reservation = Reserve(size);
 	auto pointer = BlockAllocator::Get(manager.db).AllocateData(size);
 	// Commit the reservation only after backing allocation succeeds.
@@ -842,14 +987,78 @@ data_ptr_t BufferAllocatorData::Allocate(idx_t size) {
 	return pointer;
 }
 
+data_ptr_t BufferAllocatorData::AllocateWithAccount(idx_t size) {
+	auto reservation = Reserve(size);
+	auto &block_allocator = BlockAllocator::Get(manager.db);
+	data_ptr_t result;
+	if (UsesHeader(size)) {
+		auto base = block_allocator.AllocateData(size + ACCOUNT_HEADER_SIZE);
+		auto current = GetAccount();
+		if (current) {
+			current->Update(UnsafeNumericCast<int64_t>(size));
+		}
+		new (base) shared_ptr<MemoryAccount>(std::move(current));
+		result = base + ACCOUNT_HEADER_SIZE;
+	} else {
+		result = block_allocator.AllocateData(size);
+		try {
+			AddLarge(result, size);
+		} catch (...) {
+			block_allocator.FreeData(result, size);
+			throw;
+		}
+	}
+	reservation.size = 0;
+	return result;
+}
+
+void BufferAllocatorData::FreeHuge(data_ptr_t pointer, idx_t size) {
+	// a huge allocation is always tracked by its pointer, whatever its size: it has no header, so that it keeps the
+	// placement and alignment of BlockAllocator
+	Release(size);
+	if (account_bound) {
+		if (auto owner = manager.GetLargeAllocationAccounts().Remove(pointer)) {
+			owner->Update(-UnsafeNumericCast<int64_t>(size));
+		}
+	}
+	BlockAllocator::Get(manager.db).FreeData(pointer, size);
+}
+
 void BufferAllocatorData::Free(data_ptr_t pointer, idx_t size) {
 	Release(size);
+	if (account_bound) {
+		FreeWithAccount(pointer, size);
+		return;
+	}
+	// an allocation of an account-bound allocator must be freed through that allocator
+	D_ASSERT(!manager.GetLargeAllocationAccounts().Contains(pointer));
 	BlockAllocator::Get(manager.db).FreeData(pointer, size);
+}
+
+void BufferAllocatorData::FreeWithAccount(data_ptr_t pointer, idx_t size) {
+	auto &block_allocator = BlockAllocator::Get(manager.db);
+	if (UsesHeader(size)) {
+		auto base = pointer - ACCOUNT_HEADER_SIZE;
+		auto &header = AccountHeader(base);
+		if (header) {
+			header->Update(-UnsafeNumericCast<int64_t>(size));
+		}
+		header.~shared_ptr<MemoryAccount>();
+		block_allocator.FreeData(base, size + ACCOUNT_HEADER_SIZE);
+		return;
+	}
+	if (auto owner = manager.GetLargeAllocationAccounts().Remove(pointer)) {
+		owner->Update(-UnsafeNumericCast<int64_t>(size));
+	}
+	block_allocator.FreeData(pointer, size);
 }
 
 data_ptr_t BufferAllocatorData::Reallocate(data_ptr_t pointer, idx_t old_size, idx_t size) {
 	if (old_size == size) {
 		return pointer;
+	}
+	if (account_bound) {
+		return ReallocateWithAccount(pointer, old_size, size);
 	}
 	// Keep logical growth charged while BlockAllocator decides whether optional rounding fits. This does not
 	// impose admission on the required bytes, and failure releases only this provisional growth.
@@ -864,7 +1073,73 @@ data_ptr_t BufferAllocatorData::Reallocate(data_ptr_t pointer, idx_t old_size, i
 	return result;
 }
 
-BufferAllocator::BufferAllocator(StandardBufferManager &manager)
+data_ptr_t BufferAllocatorData::ReallocateWithAccount(data_ptr_t pointer, idx_t old_size, idx_t size) {
+	const auto old_header = UsesHeader(old_size);
+	const auto new_header = UsesHeader(size);
+	// only the growth is reserved: the old allocation stays until the new one is in place
+	TempBufferPoolReservation growth(MemoryTag::ALLOCATOR, manager.GetBufferPool(),
+	                                 size > old_size ? size - old_size : 0);
+	auto &block_allocator = BlockAllocator::Get(manager.db);
+	auto &large_accounts = manager.GetLargeAllocationAccounts();
+	// the new allocation keeps the account of the old one, not the one the allocator is bound to now
+	const auto old_base = old_header ? pointer - ACCOUNT_HEADER_SIZE : pointer;
+	shared_ptr<MemoryAccount> owner;
+	if (old_header) {
+		owner = std::move(AccountHeader(old_base));
+		AccountHeader(old_base).~shared_ptr<MemoryAccount>();
+	} else {
+		owner = large_accounts.Remove(pointer);
+	}
+	data_ptr_t result;
+	try {
+		if (old_header != new_header) {
+			// the layout changes between a header and a lookup by pointer: allocate, copy and free
+			auto new_base = block_allocator.AllocateData(new_header ? size + ACCOUNT_HEADER_SIZE : size);
+			result = new_header ? new_base + ACCOUNT_HEADER_SIZE : new_base;
+			memcpy(result, pointer, MinValue<idx_t>(old_size, size));
+			block_allocator.FreeData(old_base, old_header ? old_size + ACCOUNT_HEADER_SIZE : old_size);
+		} else if (old_header) {
+			result =
+			    block_allocator.ReallocateData(old_base, old_size + ACCOUNT_HEADER_SIZE, size + ACCOUNT_HEADER_SIZE) +
+			    ACCOUNT_HEADER_SIZE;
+		} else {
+			result = block_allocator.ReallocateData(pointer, old_size, size);
+		}
+	} catch (...) {
+		// the old allocation is still there
+		if (old_header) {
+			new (old_base) shared_ptr<MemoryAccount>(std::move(owner));
+		} else if (owner) {
+			try {
+				large_accounts.Add(pointer, owner);
+			} catch (...) {
+				owner->Update(-UnsafeNumericCast<int64_t>(old_size));
+			}
+		}
+		throw;
+	}
+	if (new_header) {
+		new (result - ACCOUNT_HEADER_SIZE) shared_ptr<MemoryAccount>(owner);
+	} else if (owner) {
+		try {
+			large_accounts.Add(result, owner);
+		} catch (...) {
+			// the allocation goes on untracked: give back what it was charged
+			owner->Update(-UnsafeNumericCast<int64_t>(old_size));
+			owner = nullptr;
+		}
+	}
+	if (size < old_size) {
+		Release(old_size - size);
+	}
+	growth.size = 0;
+	if (owner) {
+		owner->Update(UnsafeNumericCast<int64_t>(size) - UnsafeNumericCast<int64_t>(old_size));
+	}
+	return result;
+}
+
+BufferAllocator::BufferAllocator(StandardBufferManager &manager, bool account_bound)
     : Allocator([](PrivateAllocatorData *data, idx_t size) { return data->Cast<BufferAllocatorData>().Allocate(size); },
                 [](PrivateAllocatorData *data, data_ptr_t pointer, idx_t size) {
 	                data->Cast<BufferAllocatorData>().Free(pointer, size);
@@ -872,14 +1147,23 @@ BufferAllocator::BufferAllocator(StandardBufferManager &manager)
                 [](PrivateAllocatorData *data, data_ptr_t pointer, idx_t old_size, idx_t size) {
 	                return data->Cast<BufferAllocatorData>().Reallocate(pointer, old_size, size);
                 },
-                make_uniq<BufferAllocatorData>(manager)) {
+                make_uniq<BufferAllocatorData>(manager, account_bound)) {
 }
 
 HugeAllocation BufferAllocator::AllocateHuge(idx_t size) {
 	D_ASSERT(size > 0);
 	auto &data = GetPrivateData()->Cast<BufferAllocatorData>();
 	auto reservation = data.Reserve(size);
-	auto pointer = BlockAllocator::Get(data.manager.GetDatabase()).AllocateHugeData(size);
+	auto &block_allocator = BlockAllocator::Get(data.manager.GetDatabase());
+	auto pointer = block_allocator.AllocateHugeData(size);
+	if (data.account_bound) {
+		try {
+			data.AddLarge(pointer, size);
+		} catch (...) {
+			block_allocator.FreeData(pointer, size);
+			throw;
+		}
+	}
 	reservation.size = 0;
 	return HugeAllocation(*this, pointer, size);
 }
@@ -922,20 +1206,20 @@ void HugeAllocation::Reset() {
 		return;
 	}
 	D_ASSERT(allocator);
-	allocator->GetPrivateData()->Cast<BufferAllocatorData>().Free(pointer, allocated_size);
+	allocator->GetPrivateData()->Cast<BufferAllocatorData>().FreeHuge(pointer, allocated_size);
 	pointer = nullptr;
 	allocated_size = 0;
 }
 
 BufferAllocator &BufferAllocator::Get(ClientContext &context) {
-	auto &manager = StandardBufferManager::GetBufferManager(context);
-	return manager.GetBufferAllocator();
+	return Get(context.GetContext());
 }
 
 BufferAllocator &BufferAllocator::Get(Context &context) {
-	return Get(context.GetDatabase());
+	return context.GetBufferManager().GetBufferAllocator();
 }
 
+// the database-level accessors are not tracked: they know no query
 BufferAllocator &BufferAllocator::Get(DatabaseInstance &db) {
 	return StandardBufferManager::GetBufferManager(db).GetBufferAllocator();
 }
@@ -946,6 +1230,49 @@ BufferAllocator &BufferAllocator::Get(AttachedDatabase &db) {
 
 BufferAllocator &StandardBufferManager::GetBufferAllocator() {
 	return buffer_allocator;
+}
+
+optional_ptr<BufferAllocator> StandardBufferManager::AcquireBufferAllocator(shared_ptr<MemoryAccount> account) {
+	D_ASSERT(account);
+	lock_guard<mutex> guard(account_allocator_lock);
+	if (free_account_allocators.empty()) {
+		// capacity for both lists first, so that no push can throw once the allocator exists, also in Release.
+		// The free list is reserved first: its capacity is never below the owning list's
+		if (account_allocators.size() == account_allocators.capacity()) {
+			const auto capacity = MaxValue<idx_t>(8, account_allocators.capacity() * 2);
+			free_account_allocators.reserve(capacity);
+			account_allocators.reserve(capacity);
+		}
+		// the constructor is private to the buffer manager, so make_uniq cannot be used
+		unique_ptr<BufferAllocator> created(new BufferAllocator(*this, true));
+		auto &created_ref = *created;
+		account_allocators.push_back(std::move(created));
+		free_account_allocators.push_back(created_ref);
+	}
+	auto &allocator = free_account_allocators.back().get();
+	free_account_allocators.pop_back();
+	allocator.GetPrivateData()->Cast<BufferAllocatorData>().SetAccount(std::move(account));
+	return allocator;
+}
+
+void StandardBufferManager::ReleaseBufferAllocator(BufferAllocator &allocator) {
+	allocator.GetPrivateData()->Cast<BufferAllocatorData>().SetAccount(nullptr);
+	// what the allocator still holds carries its account, so it can be reused right away
+	lock_guard<mutex> guard(account_allocator_lock);
+	free_account_allocators.push_back(allocator);
+}
+
+idx_t StandardBufferManager::GetAccountAllocatorCount() {
+	lock_guard<mutex> guard(account_allocator_lock);
+	return account_allocators.size();
+}
+
+LargeAllocationAccounts &StandardBufferManager::GetLargeAllocationAccounts() {
+	return *large_allocation_accounts;
+}
+
+idx_t StandardBufferManager::GetLargeAllocationCount() {
+	return large_allocation_accounts->Size();
 }
 
 } // namespace duckdb

@@ -23,6 +23,7 @@ struct CatalogTransaction;
 class DatabaseInstance;
 class FileSystem;
 class Logger;
+class MemoryAccount;
 class MetricsManager;
 class QueryProfiler;
 class RegisteredStateManager;
@@ -95,6 +96,10 @@ public:
 	DUCKDB_API FileSystem &GetFileSystem() const;
 	//! The buffer manager wrapper: forwards to the database buffer manager, tracking the allocations of the services
 	DUCKDB_API BufferManager &GetBufferManager() const;
+	//! The account that memory allocated through the buffer manager of these services is charged to, if any
+	DUCKDB_API optional_ptr<MemoryAccount> GetMemoryAccount() const;
+	//! Same, as a reference that keeps the account alive
+	DUCKDB_API shared_ptr<MemoryAccount> GetMemoryAccountRef() const;
 	//! The database-wide task scheduler
 	DUCKDB_API TaskScheduler &GetTaskScheduler() const;
 	//! The database-wide metrics manager

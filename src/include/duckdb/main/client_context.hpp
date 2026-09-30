@@ -242,7 +242,9 @@ public:
 	//! Gets current percentage of the query's progress, returns 0 in case the progress bar is disabled.
 	DUCKDB_API QueryProgress GetQueryProgress();
 	//! Snapshot the query-level metrics of the running query, keyed by metric name (e.g. "io.total_bytes_read").
-	//! Safe to call from another thread while the query runs, and regardless of whether profiling is enabled.
+	//! Safe to call from another thread while the query runs. The memory metrics are only present for a profiled query
+	//! that tracks them (not if profiling is disabled, no operator is covered or an API account is installed), and are
+	//! read live until the next query starts.
 	DUCKDB_API profiler_metrics_t GetLiveQueryMetrics();
 
 	//! Register function in the temporary schema

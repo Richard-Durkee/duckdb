@@ -216,7 +216,7 @@ BufferHandle BlockHandle::LoadFromBuffer(BlockLock &l, data_ptr_t data, unique_p
 	memory.GetBuffer() = std::move(block);
 	memory.SetState(BlockState::BLOCK_LOADED);
 	memory.IncrementReaders(l);
-	memory.GetMemoryCharge() = std::move(reservation);
+	memory.GetMemoryCharge().Replace(std::move(reservation));
 	return BufferHandle(shared_from_this(), memory.GetBuffer());
 }
 

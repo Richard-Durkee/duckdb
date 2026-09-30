@@ -16,6 +16,7 @@
 #include "duckdb/storage/buffer/temporary_file_information.hpp"
 
 namespace duckdb {
+class MemoryAccount;
 class BlockMemory;
 class AsyncTask;
 class BufferPool;
@@ -61,6 +62,10 @@ public:
 	virtual BufferHandle Allocate(Context &context, MemoryTag tag, idx_t block_size, bool can_destroy = true);
 	virtual BufferHandle Allocate(Context &context, MemoryTag tag, BlockManager *block_manager,
 	                              bool can_destroy = true);
+	virtual shared_ptr<BlockHandle> AllocateTemporaryMemory(Context &context, MemoryTag tag, idx_t block_size,
+	                                                        bool can_destroy = true);
+	virtual shared_ptr<BlockHandle> AllocateMemory(Context &context, MemoryTag tag, BlockManager *block_manager,
+	                                               bool can_destroy = true);
 	//! Pin a block handle.
 	virtual BufferHandle Pin(shared_ptr<BlockHandle> &handle) = 0;
 	virtual BufferHandle Pin(Context &context, shared_ptr<BlockHandle> &handle) = 0;
@@ -94,7 +99,36 @@ public:
 	virtual shared_ptr<BlockHandle> RegisterSmallMemory(const idx_t size);
 	//! Returns a newly registered block of memory that is smaller than the block size setting and has a memory tag.
 	virtual shared_ptr<BlockHandle> RegisterSmallMemory(MemoryTag tag, const idx_t size);
+	//! Register variants that charge the memory to the context's account; the base implementations ignore the context
+	virtual shared_ptr<BlockHandle> RegisterTransientMemory(Context &context, const idx_t size,
+	                                                        BlockManager &block_manager);
+	virtual shared_ptr<BlockHandle> RegisterSmallMemory(Context &context, MemoryTag tag, const idx_t size);
 
+	//! Charge memory allocated through this buffer manager from now on to `account` (a no-op unless supported)
+	virtual void SetMemoryAccount(optional_ptr<MemoryAccount> account) {
+	}
+	//! Installs the account unless one is installed, atomically with the check; returns whether it was installed
+	virtual bool SetMemoryAccountIfNone(optional_ptr<MemoryAccount> account) {
+		return false;
+	}
+	//! Removes the account if it is `expected`, atomically with the check; returns whether it was removed
+	virtual bool ClearMemoryAccountIf(optional_ptr<MemoryAccount> expected) {
+		return false;
+	}
+	//! A buffer allocator charging every allocation to `account`; release it when no longer handing it out
+	virtual optional_ptr<BufferAllocator> AcquireBufferAllocator(shared_ptr<MemoryAccount> account) {
+		return nullptr;
+	}
+	virtual void ReleaseBufferAllocator(BufferAllocator &allocator) {
+	}
+	//! The account that memory allocated through this buffer manager is charged to, if any
+	virtual optional_ptr<MemoryAccount> GetMemoryAccount() const {
+		return nullptr;
+	}
+	//! A reference that keeps the account alive for as long as the caller holds it, or nullptr without an account
+	virtual shared_ptr<MemoryAccount> GetMemoryAccountRef() const {
+		return nullptr;
+	}
 	//! Get the buffer allocator.
 	virtual DUCKDB_API BufferAllocator &GetBufferAllocator();
 	//! Reserve memory.

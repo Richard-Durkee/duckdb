@@ -35,6 +35,7 @@ class BaseTreeRenderer;
 class ClientContext;
 class Context;
 class ExpressionExecutor;
+class MemoryAccount;
 class ProfilingNode;
 class PhysicalOperator;
 class TreeRenderer;
@@ -107,7 +108,8 @@ public:
 	DUCKDB_API void ResetQueryStart();
 	//! Finalize query metrics for output; safe to call multiple times.
 	DUCKDB_API void FinalizeMetrics();
-	//! Snapshot the query-level metrics that are kept up to date while the query runs, keyed by metric name.
+	//! Snapshot the query-level metrics that are kept up to date while the query runs, keyed by metric name. While
+	//! profiling, query.memory_usage and query.peak_memory are added although they are not marked live.
 	DUCKDB_API profiler_metrics_t GetLiveMetrics() const;
 
 	//! Track bytes read and the time spent reading.
@@ -234,6 +236,16 @@ private:
 
 	//! Whether or not the query requires profiling
 	bool query_requires_profiling;
+	//! Uninstalls the memory account of the query, if it is the installed one; the caller holds the lock
+	void UninstallMemoryAccount();
+	//! Same, and forgets it
+	void ClearMemoryAccount();
+	//! Whether the memory account of the query is the installed one
+	bool MemoryAccountIsInstalled() const;
+	//! Whether the memory metrics of the query can be read from its memory account
+	bool ReportsMemory() const;
+	//! The query's memory account: kept after the query ended, so its usage keeps following what it holds
+	shared_ptr<MemoryAccount> query_memory_account;
 
 	//! The root of the query tree
 	unique_ptr<ProfilingNode> root;

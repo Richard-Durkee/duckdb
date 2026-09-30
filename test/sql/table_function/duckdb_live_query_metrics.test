@@ -12,10 +12,12 @@ connection_id	UBIGINT
 metric_name	VARCHAR
 metric_value	VARIANT
 
-# the metrics marked "live" in metrics.json, with the same names and types as in the final profile
+# the metrics marked "live" in metrics.json, with the same names and types as in the final profile.
+# A profiled query adds its memory metrics, which are checked at the end
 query II
 SELECT metric_name, variant_typeof(metric_value) FROM duckdb_live_query_metrics()
-WHERE connection_id = current_connection_id() ORDER BY metric_name;
+WHERE connection_id = current_connection_id() AND metric_name NOT IN ('query.memory_usage', 'query.peak_memory')
+ORDER BY metric_name;
 ----
 io.total_bytes_read	UINT64
 io.total_bytes_written	UINT64
@@ -87,3 +89,18 @@ SELECT metric_value::UBIGINT > 0 FROM duckdb_live_query_metrics()
 WHERE connection_id = (SELECT id FROM monitored) AND metric_name = 'io.total_bytes_read';
 ----
 true
+
+# a profiled query also lists the memory held by its account
+statement ok
+SET enable_profiling = 'no_output';
+
+query II
+SELECT metric_name, variant_typeof(metric_value) FROM duckdb_live_query_metrics()
+WHERE connection_id = current_connection_id() AND metric_name IN ('query.memory_usage', 'query.peak_memory')
+ORDER BY metric_name;
+----
+query.memory_usage	UINT64
+query.peak_memory	UINT64
+
+statement ok
+PRAGMA disable_profiling;

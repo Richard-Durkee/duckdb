@@ -14,6 +14,7 @@
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/buffer/block_handle.hpp"
+#include "duckdb/storage/buffer/memory_account.hpp"
 
 namespace duckdb {
 
@@ -41,8 +42,74 @@ public:
 	}
 
 public:
+	~ContextBufferManager() override {
+		if (account_allocator.load()) {
+			SetMemoryAccount(nullptr);
+		}
+	}
+
+	//! Charge memory allocated from now on to `account` (nullptr: to no account)
+	void SetMemoryAccount(optional_ptr<MemoryAccount> account) override {
+		lock_guard<mutex> guard(allocator_lock);
+		SetMemoryAccountLocked(account);
+	}
+	bool SetMemoryAccountIfNone(optional_ptr<MemoryAccount> account) override {
+		lock_guard<mutex> guard(allocator_lock);
+		if (memory_account.load()) {
+			return false;
+		}
+		SetMemoryAccountLocked(account);
+		return true;
+	}
+	bool ClearMemoryAccountIf(optional_ptr<MemoryAccount> expected) override {
+		lock_guard<mutex> guard(allocator_lock);
+		if (memory_account.load() != expected.get()) {
+			return false;
+		}
+		SetMemoryAccountLocked(nullptr);
+		return true;
+	}
+
+private:
+	void SetMemoryAccountLocked(optional_ptr<MemoryAccount> account) {
+		// whatever can throw comes first, so that a failure leaves the previous account in place
+		auto account_ref = account ? account->shared_from_this() : nullptr;
+		auto new_allocator = account ? Inner().AcquireBufferAllocator(account_ref).get() : nullptr;
+		// threads that still use the previous account hold their own reference, see GetMemoryAccountRef
+		memory_account_ref = std::move(account_ref);
+		memory_account = account.get();
+		// allocations made before keep the allocator (and account) they were made with
+		auto previous = account_allocator.exchange(new_allocator);
+		if (previous) {
+			Inner().ReleaseBufferAllocator(*previous);
+		}
+	}
+
+public:
+	optional_ptr<MemoryAccount> GetMemoryAccount() const override {
+		return memory_account.load(std::memory_order_acquire);
+	}
+	shared_ptr<MemoryAccount> GetMemoryAccountRef() const override {
+		if (!memory_account.load(std::memory_order_acquire)) {
+			return nullptr;
+		}
+		// copied under the lock that replaces it, so the account cannot be freed in between
+		lock_guard<mutex> guard(allocator_lock);
+		return memory_account_ref;
+	}
+	optional_ptr<BufferAllocator> AcquireBufferAllocator(shared_ptr<MemoryAccount> account) override {
+		return Inner().AcquireBufferAllocator(std::move(account));
+	}
+	void ReleaseBufferAllocator(BufferAllocator &allocator) override {
+		Inner().ReleaseBufferAllocator(allocator);
+	}
+
 	shared_ptr<BlockHandle> AllocateTemporaryMemory(MemoryTag tag, idx_t block_size, bool can_destroy = true) override {
-		auto result = Inner().AllocateTemporaryMemory(tag, block_size, can_destroy);
+		return AllocateTemporaryMemory(context, tag, block_size, can_destroy);
+	}
+	shared_ptr<BlockHandle> AllocateTemporaryMemory(Context &caller, MemoryTag tag, idx_t block_size,
+	                                                bool can_destroy = true) override {
+		auto result = Inner().AllocateTemporaryMemory(Tracked(caller), tag, block_size, can_destroy);
 		// Track allocation based on actual allocated size from the handle
 		if (result) {
 			TrackMemoryAllocation(result->GetMemory().GetMemoryUsage());
@@ -51,7 +118,11 @@ public:
 	}
 	shared_ptr<BlockHandle> AllocateMemory(MemoryTag tag, BlockManager *block_manager,
 	                                       bool can_destroy = true) override {
-		auto result = Inner().AllocateMemory(tag, block_manager, can_destroy);
+		return AllocateMemory(context, tag, block_manager, can_destroy);
+	}
+	shared_ptr<BlockHandle> AllocateMemory(Context &caller, MemoryTag tag, BlockManager *block_manager,
+	                                       bool can_destroy = true) override {
+		auto result = Inner().AllocateMemory(Tracked(caller), tag, block_manager, can_destroy);
 		// Track allocation based on actual allocated size from the handle
 		if (result) {
 			TrackMemoryAllocation(result->GetMemory().GetMemoryUsage());
@@ -74,16 +145,16 @@ public:
 		}
 		return result;
 	}
-	BufferHandle Allocate(Context &context, MemoryTag tag, idx_t block_size, bool can_destroy = true) override {
-		auto result = Inner().Allocate(context, tag, block_size, can_destroy);
+	BufferHandle Allocate(Context &caller, MemoryTag tag, idx_t block_size, bool can_destroy = true) override {
+		auto result = Inner().Allocate(Tracked(caller), tag, block_size, can_destroy);
 		if (result.GetBlockHandle()) {
 			TrackMemoryAllocation(result.GetBlockHandle()->GetMemory().GetMemoryUsage());
 		}
 		return result;
 	}
-	BufferHandle Allocate(Context &context, MemoryTag tag, BlockManager *block_manager,
+	BufferHandle Allocate(Context &caller, MemoryTag tag, BlockManager *block_manager,
 	                      bool can_destroy = true) override {
-		auto result = Inner().Allocate(context, tag, block_manager, can_destroy);
+		auto result = Inner().Allocate(Tracked(caller), tag, block_manager, can_destroy);
 		if (result.GetBlockHandle()) {
 			TrackMemoryAllocation(result.GetBlockHandle()->GetMemory().GetMemoryUsage());
 		}
@@ -130,24 +201,33 @@ public:
 	}
 
 	shared_ptr<BlockHandle> RegisterTransientMemory(const idx_t size, BlockManager &block_manager) override {
-		auto result = Inner().RegisterTransientMemory(size, block_manager);
+		return RegisterTransientMemory(context, size, block_manager);
+	}
+	shared_ptr<BlockHandle> RegisterTransientMemory(Context &caller, const idx_t size,
+	                                                BlockManager &block_manager) override {
+		auto result = Inner().RegisterTransientMemory(Tracked(caller), size, block_manager);
 		TrackMemoryAllocation(size);
 		return result;
 	}
 	shared_ptr<BlockHandle> RegisterSmallMemory(const idx_t size) override {
-		auto result = Inner().RegisterSmallMemory(size);
-		TrackMemoryAllocation(size);
-		return result;
+		return RegisterSmallMemory(context, MemoryTag::BASE_TABLE, size);
 	}
 	shared_ptr<BlockHandle> RegisterSmallMemory(MemoryTag tag, const idx_t size) override {
-		auto result = Inner().RegisterSmallMemory(tag, size);
+		return RegisterSmallMemory(context, tag, size);
+	}
+	shared_ptr<BlockHandle> RegisterSmallMemory(Context &caller, MemoryTag tag, const idx_t size) override {
+		auto result = Inner().RegisterSmallMemory(Tracked(caller), tag, size);
 		TrackMemoryAllocation(size);
 		return result;
 	}
 
+	//! Lock-free: a thread may still use an allocator that was rebound meanwhile, which only misattributes new
+	//! allocations
 	BufferAllocator &GetBufferAllocator() override {
-		return Inner().GetBufferAllocator();
+		auto allocator = account_allocator.load(std::memory_order_acquire);
+		return allocator ? *allocator : Inner().GetBufferAllocator();
 	}
+	//! These take no context, so reserved bytes are counted by the buffer pool but not attributed to a query account
 	void ReserveMemory(idx_t size) override {
 		return Inner().ReserveMemory(size);
 	}
@@ -218,6 +298,11 @@ public:
 	}
 
 private:
+	//! The caller's context if it names an account, else this one, so that memory is charged to this client
+	Context &Tracked(Context &caller) const {
+		return caller.GetMemoryAccount() ? caller : context;
+	}
+
 	void TrackMemoryAllocation(idx_t size) const {
 		auto profiler = context.TryGetQueryProfiler();
 		if (size > 0 && profiler) {
@@ -231,12 +316,24 @@ private:
 	}
 
 	Context &context;
+	atomic<MemoryAccount *> memory_account {nullptr};
+	mutable mutex allocator_lock;
+	shared_ptr<MemoryAccount> memory_account_ref;
+	atomic<BufferAllocator *> account_allocator {nullptr};
 };
 
 Context::Context(DatabaseInstance &db_p) : db(db_p), buffer_manager(make_uniq<ContextBufferManager>(*this)) {
 }
 
 Context::~Context() {
+}
+
+optional_ptr<MemoryAccount> Context::GetMemoryAccount() const {
+	return buffer_manager->GetMemoryAccount();
+}
+
+shared_ptr<MemoryAccount> Context::GetMemoryAccountRef() const {
+	return buffer_manager->GetMemoryAccountRef();
 }
 
 void Context::InitializeClient(ClientContext &context_p) {

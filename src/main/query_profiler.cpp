@@ -21,6 +21,7 @@
 #include "duckdb/main/profiler/metrics_manager.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/storage/buffer/buffer_pool.hpp"
+#include "duckdb/storage/buffer/memory_account.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/common/json_document.hpp"
 
@@ -131,7 +132,34 @@ void QueryProfiler::Start(const string &query) {
 	query_metrics.latency_timer = make_uniq<MetricsTimer>(StartTimer<MetricQueryTotalTime>());
 }
 
+void QueryProfiler::UninstallMemoryAccount() {
+	if (!query_memory_account) {
+		return;
+	}
+	// an account that was installed through the C++ API stays in place: the check and the removal are one step
+	BufferManager::GetBufferManager(context).ClearMemoryAccountIf(query_memory_account.get());
+}
+
+bool QueryProfiler::MemoryAccountIsInstalled() const {
+	return query_memory_account &&
+	       BufferManager::GetBufferManager(context).GetMemoryAccount().get() == query_memory_account.get();
+}
+
+bool QueryProfiler::ReportsMemory() const {
+	if (!query_memory_account) {
+		return false;
+	}
+	// a replaced account no longer follows the query; after the query ended ours is uninstalled but still read live
+	return !running || MemoryAccountIsInstalled();
+}
+
+void QueryProfiler::ClearMemoryAccount() {
+	UninstallMemoryAccount();
+	query_memory_account = nullptr;
+}
+
 void QueryProfiler::Reset() {
+	ClearMemoryAccount();
 	tree_map.clear();
 	root = nullptr;
 	metrics.reset();
@@ -150,6 +178,7 @@ void QueryProfiler::StartQuery(const string &query, bool is_explain_analyze_p, b
 		query_started = true;
 		query_metrics.ResetLiveMetrics();
 		query_metrics.bytes_scanned = 0;
+		ClearMemoryAccount();
 	}
 	if (is_explain_analyze_p) {
 		StartExplainAnalyze();
@@ -240,6 +269,8 @@ void QueryProfiler::EndQuery() {
 	unique_lock<std::mutex> guard(lock);
 	query_started = false;
 	if (!running) {
+		// a materialized query ends its profile twice: make sure no account stays installed
+		UninstallMemoryAccount();
 		return;
 	}
 	if (!IsEnabled()) {
@@ -247,7 +278,19 @@ void QueryProfiler::EndQuery() {
 		return;
 	}
 
-	FinalizeMetricsInternal();
+	try {
+		FinalizeMetricsInternal();
+	} catch (...) {
+		// the account must not outlive the query if finalizing fails
+		UninstallMemoryAccount();
+		throw;
+	}
+	if (query_memory_account && !MemoryAccountIsInstalled()) {
+		// replaced during the query: the profile has no memory metrics
+		query_memory_account = nullptr;
+	} else {
+		UninstallMemoryAccount();
+	}
 	running = false;
 	bool emit_output = false;
 
@@ -288,7 +331,12 @@ void QueryProfiler::FinalizeMetrics() {
 profiler_metrics_t QueryProfiler::GetLiveMetrics() const {
 	// StartQuery resets the counters under the lock, so a snapshot never mixes two queries
 	lock_guard<std::mutex> guard(lock);
-	return query_metrics.GetLiveMetrics();
+	auto result = query_metrics.GetLiveMetrics();
+	if (ReportsMemory()) {
+		result[MetricQueryMemoryUsage::Name] = Value::UBIGINT(query_memory_account->GetMemoryUsage());
+		result[MetricQueryPeakMemory::Name] = Value::UBIGINT(query_memory_account->GetPeakMemoryUsage());
+	}
+	return result;
 }
 
 void QueryProfiler::TrackBytesRead(const idx_t amount, const idx_t elapsed_us) {
@@ -1157,8 +1205,19 @@ void QueryProfiler::Initialize(const PhysicalOperator &root_op) {
 		running = false;
 		tree_map.clear();
 		root = nullptr;
+		ClearMemoryAccount();
 	} else {
 		metrics = make_uniq<GatheredMetrics>(Settings::Get<TrackedMetricsSetting>(context));
+		auto &buffer_manager = BufferManager::GetBufferManager(context);
+		// one account per query, only if a metric reads it; an API-installed account stays
+		const bool memory_tracked =
+		    metrics->MetricIsTracked<MetricQueryMemoryUsage>() || metrics->MetricIsTracked<MetricQueryPeakMemory>();
+		if (memory_tracked && !query_memory_account) {
+			auto account = MemoryAccount::Create();
+			if (buffer_manager.SetMemoryAccountIfNone(account.get())) {
+				query_memory_account = std::move(account);
+			}
+		}
 	}
 }
 
@@ -1247,6 +1306,10 @@ void QueryProfiler::FinalizeMetricsInternal() {
 		if (!HasScanWithoutBytesScanned(*root)) {
 			metrics->SetMetric<MetricQueryTotalBytesScanned>(cumulative_metrics.bytes_scanned);
 		}
+	}
+	if (ReportsMemory()) {
+		metrics->SetMetric<MetricQueryMemoryUsage>(query_memory_account->GetMemoryUsage());
+		metrics->SetMetric<MetricQueryPeakMemory>(query_memory_account->GetPeakMemoryUsage());
 	}
 	query_metrics.FinalizeMetrics(*metrics);
 	metrics_finalized = true;
