@@ -44,10 +44,13 @@ public:
 
 	//! Registers a transient memory buffer.
 	shared_ptr<BlockHandle> RegisterTransientMemory(const idx_t size, BlockManager &block_manager) final;
+	shared_ptr<BlockHandle> RegisterTransientMemory(Context &context, const idx_t size,
+	                                                BlockManager &block_manager) final;
 	//! Registers an in-memory buffer that cannot be unloaded until it is destroyed.
 	//! This buffer can be small (smaller than the block size of the temporary block manager).
 	//! Unpin and Pin are NOPs on this block of memory.
 	shared_ptr<BlockHandle> RegisterSmallMemory(MemoryTag tag, const idx_t size) final;
+	shared_ptr<BlockHandle> RegisterSmallMemory(Context &context, MemoryTag tag, const idx_t size) final;
 
 	idx_t GetUsedMemory() const final;
 	idx_t GetMaxMemory() const final;
@@ -64,6 +67,10 @@ public:
 	DUCKDB_API shared_ptr<BlockHandle> AllocateTemporaryMemory(MemoryTag tag, idx_t block_size,
 	                                                           bool can_destroy = true) final;
 	DUCKDB_API shared_ptr<BlockHandle> AllocateMemory(MemoryTag tag, BlockManager *block_manager,
+	                                                  bool can_destroy = true) final;
+	DUCKDB_API shared_ptr<BlockHandle> AllocateTemporaryMemory(Context &context, MemoryTag tag, idx_t block_size,
+	                                                           bool can_destroy = true) final;
+	DUCKDB_API shared_ptr<BlockHandle> AllocateMemory(Context &context, MemoryTag tag, BlockManager *block_manager,
 	                                                  bool can_destroy = true) final;
 	DUCKDB_API BufferHandle Allocate(MemoryTag tag, idx_t block_size, bool can_destroy = true) final;
 	DUCKDB_API BufferHandle Allocate(MemoryTag tag, BlockManager *block_manager, bool can_destroy = true) final;
@@ -98,6 +105,10 @@ public:
 	void SetTemporaryDirectory(const string &new_dir) final;
 
 	DUCKDB_API BufferAllocator &GetBufferAllocator() final;
+	DUCKDB_API optional_ptr<BufferAllocator> AcquireBufferAllocator(shared_ptr<MemoryTracker> tracker) final;
+	DUCKDB_API void ReleaseBufferAllocator(BufferAllocator &allocator) final;
+	//! The number of tracker-bound buffer allocators ever created (they are reused once drained); used by tests
+	DUCKDB_API idx_t GetTrackerAllocatorCount();
 
 	const DatabaseInstance &GetDatabase() const override {
 		return db;
@@ -120,6 +131,10 @@ protected:
 	template <typename... ARGS>
 	TempBufferPoolReservation EvictBlocksOrThrow(Context &context, MemoryTag tag, idx_t memory_delta,
 	                                             unique_ptr<FileBuffer> *buffer, const ARGS &...);
+	//! Same, but the reservation is not charged to the memory tracker of the context
+	template <typename... ARGS>
+	TempBufferPoolReservation EvictBlocksUntrackedOrThrow(Context &context, MemoryTag tag, idx_t memory_delta,
+	                                                      unique_ptr<FileBuffer> *buffer, const ARGS &...);
 
 	//! Register an in-memory buffer of arbitrary size, as long as it is >= BLOCK_SIZE. can_destroy signifies whether or
 	//! not the buffer can be destroyed instead of evicted,
@@ -209,6 +224,15 @@ protected:
 	unique_ptr<BlockManager> temp_block_manager;
 	//! Temporary evicted memory data per tag
 	atomic<CheckedInteger<idx_t, InternalException>> evicted_data_per_tag[MEMORY_TAG_COUNT];
+	//! The number of released allocators checked for reuse when a tracker is bound
+	static constexpr idx_t MAX_REBIND_CHECKS = 16;
+	//! Buffer allocators bound to a memory tracker, kept for the database's lifetime; a released allocator is reused
+	//! once everything it allocated is freed. Their number is bounded by the allocators that still hold allocations
+	mutex tracker_allocator_lock;
+	vector<unique_ptr<BufferAllocator>> tracker_allocators;
+	vector<reference<BufferAllocator>> released_tracker_allocators;
+	//! Where the next search for a drained allocator starts in released_tracker_allocators
+	idx_t released_scan_start = 0;
 };
 
 } // namespace duckdb

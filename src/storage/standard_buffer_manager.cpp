@@ -4,6 +4,8 @@
 #include "duckdb/common/enums/memory_tag.hpp"
 #include "duckdb/common/enums/storage_block_prefetch.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/storage/buffer/memory_tracker.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/query_profiler.hpp"
@@ -36,10 +38,77 @@ static void WriteGarbageIntoBuffer(BlockHandle &block) {
 #endif
 
 struct BufferAllocatorData : PrivateAllocatorData {
-	explicit BufferAllocatorData(StandardBufferManager &manager) : manager(manager) {
+	explicit BufferAllocatorData(StandardBufferManager &manager, bool tracker_bound = false)
+	    : manager(manager), tracker_bound(tracker_bound) {
+		if (tracker_bound) {
+			outstanding = make_unsafe_uniq_array<OutstandingSlot>(SLOT_COUNT);
+		}
 	}
 
 	StandardBufferManager &manager;
+	//! Tracker-bound allocators charge every allocation to `tracker`. They are only rebound to another tracker once
+	//! everything they allocated is freed, so a free releases the tracker its allocation was charged to. Code that
+	//! keeps such an allocator after its query ended charges whichever query it is bound to next
+	const bool tracker_bound;
+	atomic<MemoryTracker *> tracker {nullptr};
+	//! Owns `tracker`. A charge or free counts as outstanding while it uses `tracker`, so the allocator is not rebound,
+	//! and the tracker not released, until it is done
+	shared_ptr<MemoryTracker> tracker_ref;
+	//! Set while the allocator is checked for a rebind: allocations back off and retry until it is over
+	atomic<bool> rebinding {false};
+
+	//! Bytes allocated and not freed yet, spread over per-CPU slots so allocating threads rarely share a cache line
+	static constexpr idx_t SLOT_COUNT = 64;
+	struct alignas(64) OutstandingSlot {
+		atomic<int64_t> bytes {0};
+	};
+	unsafe_unique_array<OutstandingSlot> outstanding;
+
+	//! A released allocator is rebound only once everything it allocated was freed, which brings the sum back to zero
+	bool IsDrained() const {
+		int64_t total = 0;
+		for (idx_t i = 0; i < SLOT_COUNT; i++) {
+			total += outstanding[i].bytes.load();
+		}
+		return total == 0;
+	}
+	//! Rebinds a drained allocator to `new_tracker`; false if it still holds allocations. Together with Charge this
+	//! relies on the default sequentially consistent orderings of the `rebinding` flag and the outstanding counters: a
+	//! charge either sees the flag, or is seen by the drained check
+	bool TryRebind(shared_ptr<MemoryTracker> &new_tracker) {
+		rebinding.store(true);
+		if (!IsDrained()) {
+			rebinding.store(false);
+			return false;
+		}
+		tracker.store(new_tracker.get(), std::memory_order_release);
+		tracker_ref = std::move(new_tracker);
+		rebinding.store(false);
+		return true;
+	}
+	//! Charges `delta` bytes (negative: releases) to the bound tracker, counting them as outstanding around it
+	void Charge(int64_t delta) {
+		if (!tracker_bound || delta == 0) {
+			return;
+		}
+		auto cpu_id = TaskScheduler::GetEstimatedCPUId();
+		auto &slot = outstanding[cpu_id % SLOT_COUNT].bytes;
+		if (delta >= 0) {
+			// counted as outstanding before the tracker is read, and not while a rebind checks for outstanding bytes,
+			// so the allocator cannot be rebound between this charge and the free that releases it
+			while (true) {
+				slot.fetch_add(delta);
+				if (!rebinding.load()) {
+					break;
+				}
+				slot.fetch_sub(delta);
+			}
+			tracker.load(std::memory_order_acquire)->Update(delta, cpu_id);
+		} else {
+			tracker.load(std::memory_order_acquire)->Update(delta, cpu_id);
+			slot.fetch_add(delta);
+		}
+	}
 
 	TempBufferPoolReservation Reserve(idx_t size);
 	void Release(idx_t size);
@@ -133,9 +202,9 @@ idx_t StandardBufferManager::GetOperatorMemoryLimit() const {
 }
 
 template <typename... ARGS>
-TempBufferPoolReservation StandardBufferManager::EvictBlocksOrThrow(Context &context, MemoryTag tag, idx_t memory_delta,
-                                                                    unique_ptr<FileBuffer> *buffer,
-                                                                    const ARGS &...args) {
+TempBufferPoolReservation
+StandardBufferManager::EvictBlocksUntrackedOrThrow(Context &context, MemoryTag tag, idx_t memory_delta,
+                                                   unique_ptr<FileBuffer> *buffer, const ARGS &...args) {
 	auto r = buffer_pool.EvictBlocks(context, tag, memory_delta, buffer_pool.maximum_memory, buffer);
 	if (!r.success) {
 		string extra_text = StringUtil::Format(" (%s/%s used)", StringUtil::BytesToHumanReadableString(GetUsedMemory()),
@@ -146,23 +215,43 @@ TempBufferPoolReservation StandardBufferManager::EvictBlocksOrThrow(Context &con
 	return std::move(r.reservation);
 }
 
+template <typename... ARGS>
+TempBufferPoolReservation StandardBufferManager::EvictBlocksOrThrow(Context &context, MemoryTag tag, idx_t memory_delta,
+                                                                    unique_ptr<FileBuffer> *buffer,
+                                                                    const ARGS &...args) {
+	auto reservation = EvictBlocksUntrackedOrThrow(context, tag, memory_delta, buffer, args...);
+	if (auto tracker = context.GetMemoryTrackerRef()) {
+		reservation.SetTracker(std::move(tracker));
+	}
+	return reservation;
+}
+
 shared_ptr<BlockHandle> StandardBufferManager::RegisterTransientMemory(const idx_t size, BlockManager &block_manager) {
+	return RegisterTransientMemory(db.GetContext(), size, block_manager);
+}
+
+shared_ptr<BlockHandle> StandardBufferManager::RegisterTransientMemory(Context &context, const idx_t size,
+                                                                       BlockManager &block_manager) {
 	D_ASSERT(size <= block_manager.GetBlockSize());
 
 	// This comparison is the reason behind passing block_size through transient memory creation.
 	// Otherwise, any non-default block size would register as small memory, causing problems when
 	// trying to convert that memory to consistent blocks later on.
 	if (size < block_manager.GetBlockSize()) {
-		return RegisterSmallMemory(MemoryTag::IN_MEMORY_TABLE, size);
+		return RegisterSmallMemory(context, MemoryTag::IN_MEMORY_TABLE, size);
 	}
 
-	auto buffer_handle = Allocate(MemoryTag::IN_MEMORY_TABLE, &block_manager, false);
+	auto buffer_handle = Allocate(context, MemoryTag::IN_MEMORY_TABLE, &block_manager, false);
 	return buffer_handle.GetBlockHandle();
 }
 
 shared_ptr<BlockHandle> StandardBufferManager::RegisterSmallMemory(MemoryTag tag, const idx_t size) {
+	return RegisterSmallMemory(db.GetContext(), tag, size);
+}
+
+shared_ptr<BlockHandle> StandardBufferManager::RegisterSmallMemory(Context &context, MemoryTag tag, const idx_t size) {
 	D_ASSERT(size < GetBlockSize());
-	auto reservation = EvictBlocksOrThrow(db.GetContext(), tag, size, nullptr, "could not allocate block of size %s%s",
+	auto reservation = EvictBlocksOrThrow(context, tag, size, nullptr, "could not allocate block of size %s%s",
 	                                      StringUtil::BytesToHumanReadableString(size));
 
 	auto buffer = ConstructManagedBuffer(size, DEFAULT_BLOCK_HEADER_STORAGE_SIZE, nullptr, FileBufferType::TINY_BUFFER);
@@ -205,9 +294,20 @@ shared_ptr<BlockHandle> StandardBufferManager::AllocateTemporaryMemory(MemoryTag
 	return RegisterMemory(tag, block_size, Storage::DEFAULT_BLOCK_HEADER_SIZE, can_destroy);
 }
 
+shared_ptr<BlockHandle> StandardBufferManager::AllocateTemporaryMemory(Context &context, MemoryTag tag,
+                                                                       idx_t block_size, bool can_destroy) {
+	return RegisterMemory(tag, block_size, Storage::DEFAULT_BLOCK_HEADER_SIZE, can_destroy, context);
+}
+
 shared_ptr<BlockHandle> StandardBufferManager::AllocateMemory(MemoryTag tag, BlockManager *block_manager,
                                                               bool can_destroy) {
 	return RegisterMemory(tag, block_manager->GetBlockSize(), block_manager->GetBlockHeaderSize(), can_destroy);
+}
+
+shared_ptr<BlockHandle> StandardBufferManager::AllocateMemory(Context &context, MemoryTag tag,
+                                                              BlockManager *block_manager, bool can_destroy) {
+	return RegisterMemory(tag, block_manager->GetBlockSize(), block_manager->GetBlockHeaderSize(), can_destroy,
+	                      context);
 }
 
 BufferHandle StandardBufferManager::Allocate(MemoryTag tag, BlockManager *block_manager, bool can_destroy) {
@@ -402,10 +502,11 @@ BufferHandle StandardBufferManager::Pin(Context &context, shared_ptr<BlockHandle
 	}
 
 	// evict blocks until we have space for the current block
+	// the bytes belong to the tracker of the block, if it has one, not to the query that loads it: see Replace
 	unique_ptr<FileBuffer> reusable_buffer;
-	auto reservation =
-	    EvictBlocksOrThrow(context, block_memory.GetMemoryTag(), required_memory, &reusable_buffer,
-	                       "failed to pin block of size %s%s", StringUtil::BytesToHumanReadableString(required_memory));
+	auto reservation = EvictBlocksUntrackedOrThrow(context, block_memory.GetMemoryTag(), required_memory,
+	                                               &reusable_buffer, "failed to pin block of size %s%s",
+	                                               StringUtil::BytesToHumanReadableString(required_memory));
 
 	// lock the handle again and repeat the check (in case anybody loaded in the meantime)
 	auto lock = block_memory.GetLock();
@@ -423,7 +524,7 @@ BufferHandle StandardBufferManager::Pin(Context &context, shared_ptr<BlockHandle
 			return buf; // Buffer was destroyed (e.g., due to DestroyBufferUpon::Eviction)
 		}
 		auto &memory_charge = block_memory.GetMemoryCharge(lock);
-		memory_charge = std::move(reservation);
+		memory_charge.Replace(std::move(reservation));
 		// in the case of a variable sized block, the buffer may be smaller than a full block.
 		int64_t delta = NumericCast<int64_t>(block_memory.GetBuffer(lock)->AllocSize()) -
 		                NumericCast<int64_t>(block_memory.GetMemoryUsage());
@@ -837,13 +938,16 @@ void BufferAllocatorData::Release(idx_t size) {
 data_ptr_t BufferAllocatorData::Allocate(idx_t size) {
 	auto reservation = Reserve(size);
 	auto pointer = BlockAllocator::Get(manager.db).AllocateData(size);
-	// Commit the reservation only after backing allocation succeeds.
+	// Commit the reservation only after backing allocation succeeds. The reservation has no tracker, the bytes are
+	// charged to the allocator's tracker here
 	reservation.size = 0;
+	Charge(UnsafeNumericCast<int64_t>(size));
 	return pointer;
 }
 
 void BufferAllocatorData::Free(data_ptr_t pointer, idx_t size) {
 	Release(size);
+	Charge(-UnsafeNumericCast<int64_t>(size));
 	BlockAllocator::Get(manager.db).FreeData(pointer, size);
 }
 
@@ -861,10 +965,11 @@ data_ptr_t BufferAllocatorData::Reallocate(data_ptr_t pointer, idx_t old_size, i
 		Release(old_size - size);
 	}
 	growth.size = 0;
+	Charge(UnsafeNumericCast<int64_t>(size) - UnsafeNumericCast<int64_t>(old_size));
 	return result;
 }
 
-BufferAllocator::BufferAllocator(StandardBufferManager &manager)
+BufferAllocator::BufferAllocator(StandardBufferManager &manager, bool tracker_bound)
     : Allocator([](PrivateAllocatorData *data, idx_t size) { return data->Cast<BufferAllocatorData>().Allocate(size); },
                 [](PrivateAllocatorData *data, data_ptr_t pointer, idx_t size) {
 	                data->Cast<BufferAllocatorData>().Free(pointer, size);
@@ -872,7 +977,7 @@ BufferAllocator::BufferAllocator(StandardBufferManager &manager)
                 [](PrivateAllocatorData *data, data_ptr_t pointer, idx_t old_size, idx_t size) {
 	                return data->Cast<BufferAllocatorData>().Reallocate(pointer, old_size, size);
                 },
-                make_uniq<BufferAllocatorData>(manager)) {
+                make_uniq<BufferAllocatorData>(manager, tracker_bound)) {
 }
 
 HugeAllocation BufferAllocator::AllocateHuge(idx_t size) {
@@ -881,6 +986,7 @@ HugeAllocation BufferAllocator::AllocateHuge(idx_t size) {
 	auto reservation = data.Reserve(size);
 	auto pointer = BlockAllocator::Get(data.manager.GetDatabase()).AllocateHugeData(size);
 	reservation.size = 0;
+	data.Charge(UnsafeNumericCast<int64_t>(size));
 	return HugeAllocation(*this, pointer, size);
 }
 
@@ -928,14 +1034,16 @@ void HugeAllocation::Reset() {
 }
 
 BufferAllocator &BufferAllocator::Get(ClientContext &context) {
-	auto &manager = StandardBufferManager::GetBufferManager(context);
-	return manager.GetBufferAllocator();
+	return Get(context.GetContext());
 }
 
+// Objects created during a profiled query that keep this allocator keep it from draining, so one more tracker-bound
+// allocator exists per such query: their number is bounded by the allocations that are still alive
 BufferAllocator &BufferAllocator::Get(Context &context) {
-	return Get(context.GetDatabase());
+	return context.GetBufferManager().GetBufferAllocator();
 }
 
+// the database-level accessors are not tracked: they know no query
 BufferAllocator &BufferAllocator::Get(DatabaseInstance &db) {
 	return StandardBufferManager::GetBufferManager(db).GetBufferAllocator();
 }
@@ -946,6 +1054,42 @@ BufferAllocator &BufferAllocator::Get(AttachedDatabase &db) {
 
 BufferAllocator &StandardBufferManager::GetBufferAllocator() {
 	return buffer_allocator;
+}
+
+optional_ptr<BufferAllocator> StandardBufferManager::AcquireBufferAllocator(shared_ptr<MemoryTracker> tracker) {
+	D_ASSERT(tracker);
+	lock_guard<mutex> guard(tracker_allocator_lock);
+	// an allocator with outstanding allocations stays released until they are freed: check a bounded number per call,
+	// starting where the previous call stopped so that the others get their turn
+	const auto released_count = released_tracker_allocators.size();
+	const auto checks = MinValue<idx_t>(released_count, MAX_REBIND_CHECKS);
+	for (idx_t i = 0; i < checks; i++) {
+		const auto index = (released_scan_start + i) % released_count;
+		auto candidate = released_tracker_allocators[index];
+		if (candidate.get().GetPrivateData()->Cast<BufferAllocatorData>().TryRebind(tracker)) {
+			released_tracker_allocators[index] = released_tracker_allocators.back();
+			released_tracker_allocators.pop_back();
+			released_scan_start = index;
+			return candidate.get();
+		}
+	}
+	released_scan_start = released_count > 0 ? (released_scan_start + checks) % released_count : 0;
+	// the constructor is private to the buffer manager, so make_uniq cannot be used
+	tracker_allocators.push_back(unique_ptr<BufferAllocator>(new BufferAllocator(*this, true)));
+	auto &allocator = *tracker_allocators.back();
+	allocator.GetPrivateData()->Cast<BufferAllocatorData>().TryRebind(tracker);
+	return allocator;
+}
+
+void StandardBufferManager::ReleaseBufferAllocator(BufferAllocator &allocator) {
+	// the allocator keeps charging its tracker for what is still outstanding; it is rebound once that is freed
+	lock_guard<mutex> guard(tracker_allocator_lock);
+	released_tracker_allocators.push_back(allocator);
+}
+
+idx_t StandardBufferManager::GetTrackerAllocatorCount() {
+	lock_guard<mutex> guard(tracker_allocator_lock);
+	return tracker_allocators.size();
 }
 
 } // namespace duckdb

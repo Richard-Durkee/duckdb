@@ -224,13 +224,16 @@ class BufferAllocator : public Allocator {
 public:
 	//! Allocate with a huge-page hint, retaining the matching release path.
 	DUCKDB_API HugeAllocation AllocateHuge(idx_t size);
+	//! While a tracker is installed this allocator is bound to it: do not keep it past the query, or its
+	//! allocations are charged to whichever query holds it next.
 	DUCKDB_API static BufferAllocator &Get(ClientContext &context);
+	//! See Get(ClientContext &)
 	DUCKDB_API static BufferAllocator &Get(Context &context);
 	DUCKDB_API static BufferAllocator &Get(DatabaseInstance &db);
 	DUCKDB_API static BufferAllocator &Get(AttachedDatabase &db);
 
 private:
-	explicit BufferAllocator(StandardBufferManager &manager);
+	explicit BufferAllocator(StandardBufferManager &manager, bool tracker_bound = false);
 };
 
 } // namespace duckdb

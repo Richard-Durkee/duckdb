@@ -21,6 +21,7 @@
 #include "duckdb/main/profiler/metrics_manager.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/storage/buffer/buffer_pool.hpp"
+#include "duckdb/storage/buffer/memory_tracker.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/common/json_document.hpp"
 
@@ -131,7 +132,36 @@ void QueryProfiler::Start(const string &query) {
 	query_metrics.latency_timer = make_uniq<MetricsTimer>(StartTimer<MetricQueryTotalTime>());
 }
 
+void QueryProfiler::UninstallMemoryTracker() {
+	if (!query_memory_tracker) {
+		return;
+	}
+	// a tracker that was installed through the C++ API stays in place: the check and the removal are one step
+	BufferManager::GetBufferManager(context).ClearMemoryTrackerIf(query_memory_tracker.get());
+}
+
+bool QueryProfiler::MemoryTrackerIsInstalled() const {
+	return query_memory_tracker &&
+	       BufferManager::GetBufferManager(context).GetMemoryTracker().get() == query_memory_tracker.get();
+}
+
+bool QueryProfiler::ReportsMemory() const {
+	if (!query_memory_tracker) {
+		return false;
+	}
+	// while the query runs, a tracker installed through the C++ API in the meantime has replaced ours: ours then
+	// holds a value that no longer follows the query. After the query ended ours is uninstalled and keeps its final
+	// value, unless it was replaced: EndQuery forgets it then
+	return !running || MemoryTrackerIsInstalled();
+}
+
+void QueryProfiler::ClearMemoryTracker() {
+	UninstallMemoryTracker();
+	query_memory_tracker = nullptr;
+}
+
 void QueryProfiler::Reset() {
+	ClearMemoryTracker();
 	tree_map.clear();
 	root = nullptr;
 	metrics.reset();
@@ -150,6 +180,7 @@ void QueryProfiler::StartQuery(const string &query, bool is_explain_analyze_p, b
 		query_started = true;
 		query_metrics.ResetLiveMetrics();
 		query_metrics.bytes_scanned = 0;
+		ClearMemoryTracker();
 	}
 	if (is_explain_analyze_p) {
 		StartExplainAnalyze();
@@ -240,6 +271,9 @@ void QueryProfiler::EndQuery() {
 	unique_lock<std::mutex> guard(lock);
 	query_started = false;
 	if (!running) {
+		// the profile ended before this call, as every materialized query ends it with its statement and again when the
+		// call returns: a tracker still installed must not outlive the query, and the final values stay readable
+		UninstallMemoryTracker();
 		return;
 	}
 	if (!IsEnabled()) {
@@ -247,7 +281,19 @@ void QueryProfiler::EndQuery() {
 		return;
 	}
 
-	FinalizeMetricsInternal();
+	try {
+		FinalizeMetricsInternal();
+	} catch (...) {
+		// the tracker must not outlive the query because reading its metrics failed
+		UninstallMemoryTracker();
+		throw;
+	}
+	if (query_memory_tracker && !MemoryTrackerIsInstalled()) {
+		// replaced during the query: its value stopped following the query, and the profile has none either
+		query_memory_tracker = nullptr;
+	} else {
+		UninstallMemoryTracker();
+	}
 	running = false;
 	bool emit_output = false;
 
@@ -288,7 +334,12 @@ void QueryProfiler::FinalizeMetrics() {
 profiler_metrics_t QueryProfiler::GetLiveMetrics() const {
 	// StartQuery resets the counters under the lock, so a snapshot never mixes two queries
 	lock_guard<std::mutex> guard(lock);
-	return query_metrics.GetLiveMetrics();
+	auto result = query_metrics.GetLiveMetrics();
+	if (ReportsMemory()) {
+		result[MetricQueryMemoryUsage::Name] = Value::UBIGINT(query_memory_tracker->GetMemoryUsage());
+		result[MetricQueryPeakMemory::Name] = Value::UBIGINT(query_memory_tracker->GetPeakMemoryUsage());
+	}
+	return result;
 }
 
 void QueryProfiler::TrackBytesRead(const idx_t amount, const idx_t elapsed_us) {
@@ -1157,8 +1208,19 @@ void QueryProfiler::Initialize(const PhysicalOperator &root_op) {
 		running = false;
 		tree_map.clear();
 		root = nullptr;
+		ClearMemoryTracker();
 	} else {
 		metrics = make_uniq<GatheredMetrics>(Settings::Get<TrackedMetricsSetting>(context));
+		auto &buffer_manager = BufferManager::GetBufferManager(context);
+		// installed once per query, so memory allocated before a second Initialize stays on the same tracker, and only
+		// if a metric reads it. A tracker that was installed through the C++ API stays in place, and then the query
+		// reports no memory metrics
+		const bool memory_tracked =
+		    metrics->MetricIsTracked<MetricQueryMemoryUsage>() || metrics->MetricIsTracked<MetricQueryPeakMemory>();
+		if (memory_tracked && !query_memory_tracker && !buffer_manager.GetMemoryTracker()) {
+			query_memory_tracker = MemoryTracker::Create();
+			buffer_manager.SetMemoryTracker(query_memory_tracker.get());
+		}
 	}
 }
 
@@ -1247,6 +1309,10 @@ void QueryProfiler::FinalizeMetricsInternal() {
 		if (!HasScanWithoutBytesScanned(*root)) {
 			metrics->SetMetric<MetricQueryTotalBytesScanned>(cumulative_metrics.bytes_scanned);
 		}
+	}
+	if (ReportsMemory()) {
+		metrics->SetMetric<MetricQueryMemoryUsage>(query_memory_tracker->GetMemoryUsage());
+		metrics->SetMetric<MetricQueryPeakMemory>(query_memory_tracker->GetPeakMemoryUsage());
 	}
 	query_metrics.FinalizeMetrics(*metrics);
 	metrics_finalized = true;

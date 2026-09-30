@@ -242,7 +242,14 @@ public:
 	//! Gets current percentage of the query's progress, returns 0 in case the progress bar is disabled.
 	DUCKDB_API QueryProgress GetQueryProgress();
 	//! Snapshot the query-level metrics of the running query, keyed by metric name (e.g. "io.total_bytes_read").
-	//! Safe to call from another thread while the query runs, and regardless of whether profiling is enabled.
+	//! Safe to call from another thread while the query runs. The memory metrics exist for a profiled query that tracks
+	//! query.memory_usage or query.peak_memory, unless another tracker was installed through the C++ API when it
+	//! started or while it ran. They are read while the query runs and, afterwards, until the next query starts, when
+	//! they follow what its memory still accounts for, for example a materialized result, so they can drop. Until then
+	//! the connection holds the tracker, about 4 KB, and the buffer allocator bound to it, about 4 KB more. A block
+	//! that outlives a profiled query, such as the data of a CREATE TABLE AS into an in-memory table, holds the tracker
+	//! until it is freed, the allocator only while allocations made through it exist. The others are kept regardless of
+	//! whether profiling is enabled.
 	DUCKDB_API profiler_metrics_t GetLiveQueryMetrics();
 
 	//! Register function in the temporary schema

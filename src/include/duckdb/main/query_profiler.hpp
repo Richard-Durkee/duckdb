@@ -35,6 +35,7 @@ class BaseTreeRenderer;
 class ClientContext;
 class Context;
 class ExpressionExecutor;
+class MemoryTracker;
 class ProfilingNode;
 class PhysicalOperator;
 class TreeRenderer;
@@ -234,6 +235,21 @@ private:
 
 	//! Whether or not the query requires profiling
 	bool query_requires_profiling;
+	//! Uninstalls the memory tracker of the query, if it is the installed one; the caller holds the lock
+	void UninstallMemoryTracker();
+	//! Same, and forgets it
+	void ClearMemoryTracker();
+	//! Whether the memory tracker of the query is the installed one
+	bool MemoryTrackerIsInstalled() const;
+	//! Whether the memory metrics of the query can be read from its memory tracker
+	bool ReportsMemory() const;
+	//! The memory the query holds in blocks and allocations made through the buffer manager while it was profiled. It
+	//! is uninstalled when the query ends, and kept until the next query starts so that the final values stay readable.
+	//! It is forgotten at once if profiling is disabled for the query or if another tracker replaced it. Until then it
+	//! costs about 4 KB, plus about 4 KB for the buffer allocator bound to it. A block that outlives the query, for
+	//! example the data of a CREATE TABLE AS into an in-memory table, holds the tracker through its reservation until
+	//! it is freed. The allocator is only held by allocations still made through it, which block buffers are not
+	shared_ptr<MemoryTracker> query_memory_tracker;
 
 	//! The root of the query tree
 	unique_ptr<ProfilingNode> root;

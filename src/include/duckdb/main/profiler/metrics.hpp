@@ -22,6 +22,20 @@ struct MetricQueryCPUTime {
 	static constexpr const char *Unit = "seconds";
 	static constexpr const char *TypeStr = "double";
 };
+struct MetricQueryMemoryUsage {
+	using METRIC_TYPE = uint64_t;
+	static constexpr const char *Name = "query.memory_usage";
+	static constexpr const char *Description = "Memory the query currently holds in blocks and allocations made through the buffer manager while it was profiled. It is only measured for a query that is profiled and tracks this metric or query.peak_memory, and not if another tracker was installed through the C++ API when the query started or while it ran. Blocks created before profiling started, such as persistent table blocks, and reservations that are not backed by a block or an allocation are not attributed to the query";
+	static constexpr const char *Unit = "bytes";
+	static constexpr const char *TypeStr = "uint64";
+};
+struct MetricQueryPeakMemory {
+	using METRIC_TYPE = uint64_t;
+	static constexpr const char *Name = "query.peak_memory";
+	static constexpr const char *Description = "Peak of the memory the query held in blocks and allocations made through the buffer manager while it was profiled, with the same attribution and tracking as memory_usage. The peak is accurate to about 2 MB, so a query that held less than that can report 0";
+	static constexpr const char *Unit = "bytes";
+	static constexpr const char *TypeStr = "uint64";
+};
 struct MetricQuerySQL {
 	using METRIC_TYPE = string;
 	static constexpr const char *Name = "query.sql";

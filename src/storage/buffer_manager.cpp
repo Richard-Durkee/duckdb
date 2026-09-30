@@ -117,6 +117,25 @@ BufferHandle BufferManager::Allocate(Context &context, MemoryTag tag, BlockManag
 	return Allocate(tag, block_manager, can_destroy);
 }
 
+shared_ptr<BlockHandle> BufferManager::AllocateTemporaryMemory(Context &context, MemoryTag tag, idx_t block_size,
+                                                               bool can_destroy) {
+	return AllocateTemporaryMemory(tag, block_size, can_destroy);
+}
+
+shared_ptr<BlockHandle> BufferManager::AllocateMemory(Context &context, MemoryTag tag, BlockManager *block_manager,
+                                                      bool can_destroy) {
+	return AllocateMemory(tag, block_manager, can_destroy);
+}
+
+shared_ptr<BlockHandle> BufferManager::RegisterTransientMemory(Context &context, const idx_t size,
+                                                               BlockManager &block_manager) {
+	return RegisterTransientMemory(size, block_manager);
+}
+
+shared_ptr<BlockHandle> BufferManager::RegisterSmallMemory(Context &context, MemoryTag tag, const idx_t size) {
+	return RegisterSmallMemory(tag, size);
+}
+
 vector<unique_ptr<AsyncTask>> BufferManager::CreatePrefetchTasks(Context &context,
                                                                  vector<shared_ptr<BlockHandle>> &handles) {
 	Prefetch(context, handles);

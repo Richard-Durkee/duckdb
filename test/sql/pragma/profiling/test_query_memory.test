@@ -1,0 +1,48 @@
+# name: test/sql/pragma/profiling/test_query_memory.test
+# description: The memory a query holds is measured by its memory tracker
+# group: [profiling]
+
+require json
+
+require no_vector_verification
+
+statement ok
+SET threads = 4;
+
+statement ok
+SET enable_profiling = 'json';
+
+statement ok
+SET tracked_metrics = ['query.peak_memory', 'query.memory_usage'];
+
+# sorting 4M rows holds at least their 8-byte payloads in buffer-managed blocks
+statement ok
+SET profiling_output = '{TEST_DIR}/query_memory_sort.json';
+
+statement ok
+SELECT x FROM range(4000000) t(x) ORDER BY hash(x) OFFSET 3999999;
+
+# the build side of a hash join holds its 2M rows of 16 bytes, whichever side is built and also when the join runs
+# externally or with a perfect hash table
+statement ok
+SET profiling_output = '{TEST_DIR}/query_memory_join.json';
+
+statement ok
+SELECT sum(a.p + b.q)
+FROM (SELECT range AS k, range * 2 AS p FROM range(2000000)) a
+JOIN (SELECT range AS k, range * 3 AS q FROM range(2000000)) b ON a.k = b.k;
+
+statement ok
+PRAGMA disable_profiling;
+
+query II
+SELECT prof.query.peak_memory >= 32000000, prof.query.memory_usage <= prof.query.peak_memory
+FROM '{TEST_DIR}/query_memory_sort.json' prof;
+----
+true	true
+
+query II
+SELECT prof.query.peak_memory >= 16000000, prof.query.memory_usage <= prof.query.peak_memory
+FROM '{TEST_DIR}/query_memory_join.json' prof;
+----
+true	true

@@ -1,0 +1,68 @@
+# name: test/sql/pragma/profiling/test_query_memory_persistent.test
+# description: The blocks that the scan of a persistent table loads are not attributed to the query
+# group: [profiling]
+
+require json
+
+require no_vector_verification
+
+# the bound below is one block: with smaller blocks the charges stay in the per-CPU caches of the tracker
+require block_size 262144
+
+statement ok
+SET threads = 4;
+
+statement ok
+ATTACH '{TEST_DIR}/query_memory_persistent.db' AS persistent;
+
+statement ok
+CREATE TABLE persistent.t AS SELECT range AS x FROM range(4000000);
+
+statement ok
+DETACH persistent;
+
+# the blocks of the table are loaded from the file by the scan
+statement ok
+ATTACH '{TEST_DIR}/query_memory_persistent.db' AS persistent (READ_ONLY);
+
+statement ok
+SET enable_profiling = 'json';
+
+statement ok
+SET tracked_metrics = ['query.peak_memory', 'query.memory_usage'];
+
+statement ok
+SET profiling_output = '{TEST_DIR}/query_memory_scan.json';
+
+statement ok
+SELECT sum(x) FROM persistent.t;
+
+# a query that holds memory of its own in the same session, so that the bound below is not met by having no tracker
+statement ok
+SET profiling_output = '{TEST_DIR}/query_memory_held.json';
+
+statement ok
+SELECT x FROM range(4000000) t(x) ORDER BY hash(x) OFFSET 3999999;
+
+statement ok
+PRAGMA disable_profiling;
+
+query I
+SELECT prof.query.peak_memory >= 32000000
+FROM '{TEST_DIR}/query_memory_held.json' prof;
+----
+true
+
+query I
+SELECT prof.query.peak_memory IS NOT NULL
+FROM '{TEST_DIR}/query_memory_scan.json' prof;
+----
+true
+
+# the table is 32 MB. The scan itself peaks at 32 KB with 1, 4 and 16 threads, and a block is charged to the peak at
+# once, so charging the blocks in flight to the query would show as at least one block
+query I
+SELECT prof.query.peak_memory < 262144
+FROM '{TEST_DIR}/query_memory_scan.json' prof;
+----
+true

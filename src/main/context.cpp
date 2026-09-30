@@ -14,6 +14,7 @@
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/buffer/block_handle.hpp"
+#include "duckdb/storage/buffer/memory_tracker.hpp"
 
 namespace duckdb {
 
@@ -41,8 +42,66 @@ public:
 	}
 
 public:
+	~ContextBufferManager() override {
+		if (tracker_allocator.load()) {
+			SetMemoryTracker(nullptr);
+		}
+	}
+
+	//! Charge memory allocated from now on to `tracker` (nullptr: to no tracker)
+	void SetMemoryTracker(optional_ptr<MemoryTracker> tracker) override {
+		lock_guard<mutex> guard(allocator_lock);
+		SetMemoryTrackerLocked(tracker);
+	}
+	bool ClearMemoryTrackerIf(optional_ptr<MemoryTracker> expected) override {
+		lock_guard<mutex> guard(allocator_lock);
+		if (memory_tracker.load() != expected.get()) {
+			return false;
+		}
+		SetMemoryTrackerLocked(nullptr);
+		return true;
+	}
+
+private:
+	void SetMemoryTrackerLocked(optional_ptr<MemoryTracker> tracker) {
+		// threads that still use the previous tracker hold their own reference, see GetMemoryTrackerRef
+		memory_tracker_ref = tracker ? tracker->shared_from_this() : nullptr;
+		memory_tracker = tracker.get();
+		// allocations made before keep the allocator (and tracker) they were made with
+		auto previous = tracker_allocator.exchange(nullptr);
+		if (previous) {
+			Inner().ReleaseBufferAllocator(*previous);
+		}
+		if (tracker) {
+			tracker_allocator = Inner().AcquireBufferAllocator(tracker->shared_from_this()).get();
+		}
+	}
+
+public:
+	optional_ptr<MemoryTracker> GetMemoryTracker() const override {
+		return memory_tracker.load(std::memory_order_acquire);
+	}
+	shared_ptr<MemoryTracker> GetMemoryTrackerRef() const override {
+		if (!memory_tracker.load(std::memory_order_acquire)) {
+			return nullptr;
+		}
+		// copied under the lock that replaces it, so the tracker cannot be freed in between
+		lock_guard<mutex> guard(allocator_lock);
+		return memory_tracker_ref;
+	}
+	optional_ptr<BufferAllocator> AcquireBufferAllocator(shared_ptr<MemoryTracker> tracker) override {
+		return Inner().AcquireBufferAllocator(std::move(tracker));
+	}
+	void ReleaseBufferAllocator(BufferAllocator &allocator) override {
+		Inner().ReleaseBufferAllocator(allocator);
+	}
+
 	shared_ptr<BlockHandle> AllocateTemporaryMemory(MemoryTag tag, idx_t block_size, bool can_destroy = true) override {
-		auto result = Inner().AllocateTemporaryMemory(tag, block_size, can_destroy);
+		return AllocateTemporaryMemory(context, tag, block_size, can_destroy);
+	}
+	shared_ptr<BlockHandle> AllocateTemporaryMemory(Context &caller, MemoryTag tag, idx_t block_size,
+	                                                bool can_destroy = true) override {
+		auto result = Inner().AllocateTemporaryMemory(Tracked(caller), tag, block_size, can_destroy);
 		// Track allocation based on actual allocated size from the handle
 		if (result) {
 			TrackMemoryAllocation(result->GetMemory().GetMemoryUsage());
@@ -51,7 +110,11 @@ public:
 	}
 	shared_ptr<BlockHandle> AllocateMemory(MemoryTag tag, BlockManager *block_manager,
 	                                       bool can_destroy = true) override {
-		auto result = Inner().AllocateMemory(tag, block_manager, can_destroy);
+		return AllocateMemory(context, tag, block_manager, can_destroy);
+	}
+	shared_ptr<BlockHandle> AllocateMemory(Context &caller, MemoryTag tag, BlockManager *block_manager,
+	                                       bool can_destroy = true) override {
+		auto result = Inner().AllocateMemory(Tracked(caller), tag, block_manager, can_destroy);
 		// Track allocation based on actual allocated size from the handle
 		if (result) {
 			TrackMemoryAllocation(result->GetMemory().GetMemoryUsage());
@@ -74,16 +137,16 @@ public:
 		}
 		return result;
 	}
-	BufferHandle Allocate(Context &context, MemoryTag tag, idx_t block_size, bool can_destroy = true) override {
-		auto result = Inner().Allocate(context, tag, block_size, can_destroy);
+	BufferHandle Allocate(Context &caller, MemoryTag tag, idx_t block_size, bool can_destroy = true) override {
+		auto result = Inner().Allocate(Tracked(caller), tag, block_size, can_destroy);
 		if (result.GetBlockHandle()) {
 			TrackMemoryAllocation(result.GetBlockHandle()->GetMemory().GetMemoryUsage());
 		}
 		return result;
 	}
-	BufferHandle Allocate(Context &context, MemoryTag tag, BlockManager *block_manager,
+	BufferHandle Allocate(Context &caller, MemoryTag tag, BlockManager *block_manager,
 	                      bool can_destroy = true) override {
-		auto result = Inner().Allocate(context, tag, block_manager, can_destroy);
+		auto result = Inner().Allocate(Tracked(caller), tag, block_manager, can_destroy);
 		if (result.GetBlockHandle()) {
 			TrackMemoryAllocation(result.GetBlockHandle()->GetMemory().GetMemoryUsage());
 		}
@@ -130,24 +193,31 @@ public:
 	}
 
 	shared_ptr<BlockHandle> RegisterTransientMemory(const idx_t size, BlockManager &block_manager) override {
-		auto result = Inner().RegisterTransientMemory(size, block_manager);
+		return RegisterTransientMemory(context, size, block_manager);
+	}
+	shared_ptr<BlockHandle> RegisterTransientMemory(Context &caller, const idx_t size,
+	                                                BlockManager &block_manager) override {
+		auto result = Inner().RegisterTransientMemory(Tracked(caller), size, block_manager);
 		TrackMemoryAllocation(size);
 		return result;
 	}
 	shared_ptr<BlockHandle> RegisterSmallMemory(const idx_t size) override {
-		auto result = Inner().RegisterSmallMemory(size);
-		TrackMemoryAllocation(size);
-		return result;
+		return RegisterSmallMemory(context, MemoryTag::BASE_TABLE, size);
 	}
 	shared_ptr<BlockHandle> RegisterSmallMemory(MemoryTag tag, const idx_t size) override {
-		auto result = Inner().RegisterSmallMemory(tag, size);
+		return RegisterSmallMemory(context, tag, size);
+	}
+	shared_ptr<BlockHandle> RegisterSmallMemory(Context &caller, MemoryTag tag, const idx_t size) override {
+		auto result = Inner().RegisterSmallMemory(Tracked(caller), tag, size);
 		TrackMemoryAllocation(size);
 		return result;
 	}
 
 	BufferAllocator &GetBufferAllocator() override {
-		return Inner().GetBufferAllocator();
+		auto allocator = tracker_allocator.load(std::memory_order_acquire);
+		return allocator ? *allocator : Inner().GetBufferAllocator();
 	}
+	//! These take no context, so reserved bytes are counted by the buffer pool but not attributed to a query tracker
 	void ReserveMemory(idx_t size) override {
 		return Inner().ReserveMemory(size);
 	}
@@ -218,6 +288,13 @@ public:
 	}
 
 private:
+	//! The caller's context, or this one when the caller names no tracker, so that the memory is charged to this
+	//! client's tracker. The buffer manager uses the context for eviction and spilling, which belong to this client
+	//! either way.
+	Context &Tracked(Context &caller) const {
+		return caller.GetMemoryTracker() ? caller : context;
+	}
+
 	void TrackMemoryAllocation(idx_t size) const {
 		auto profiler = context.TryGetQueryProfiler();
 		if (size > 0 && profiler) {
@@ -231,12 +308,24 @@ private:
 	}
 
 	Context &context;
+	atomic<MemoryTracker *> memory_tracker {nullptr};
+	mutable mutex allocator_lock;
+	shared_ptr<MemoryTracker> memory_tracker_ref;
+	atomic<BufferAllocator *> tracker_allocator {nullptr};
 };
 
 Context::Context(DatabaseInstance &db_p) : db(db_p), buffer_manager(make_uniq<ContextBufferManager>(*this)) {
 }
 
 Context::~Context() {
+}
+
+optional_ptr<MemoryTracker> Context::GetMemoryTracker() const {
+	return buffer_manager->GetMemoryTracker();
+}
+
+shared_ptr<MemoryTracker> Context::GetMemoryTrackerRef() const {
+	return buffer_manager->GetMemoryTrackerRef();
 }
 
 void Context::InitializeClient(ClientContext &context_p) {
