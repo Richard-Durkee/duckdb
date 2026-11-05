@@ -90,7 +90,8 @@ set(TEST_COMMON_VECTORS
     test_validity_mask_slice_in_place.cpp
     test_vector_buffer_validity.cpp
     test_vector_to_string.cpp
-    test_lazy_vector.cpp)
+    test_lazy_vector.cpp
+    test_array_vector_iterator.cpp)
 set_source_files_properties(${TEST_COMMON_VECTORS} PROPERTIES UNITY_GROUP
                                                               vectors)
 
