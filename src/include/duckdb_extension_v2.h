@@ -1515,6 +1515,15 @@ typedef struct {
 	(duckdb_v2_stats_handle stats, duckdb_v2_value_handle *value, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_stats_set_value)
 	(duckdb_v2_stats_handle stats, duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_dictionary_create)
+	(duckdb_v2_logical_type_handle type, idx_t size, duckdb_v2_dictionary_handle *out_dictionary,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_dictionary_destroy)(duckdb_v2_dictionary_handle *dictionary);
+	DUCKDB_V2_ERROR(*duckdb_v2_dictionary_get_vector)
+	(duckdb_v2_dictionary_handle dictionary, duckdb_v2_vector_handle *out_vector, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vector_dictionary)
+	(duckdb_v2_vector_handle vector, duckdb_v2_dictionary_handle dictionary, const uint32_t *sel, idx_t count,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_get_generic_property)
 	(duckdb_v2_aggregate_function_handle function, const char *name, idx_t name_length,
 	 duckdb_v2_value_handle *out_value, duckdb_v2_error_info_handle *err);
@@ -3809,6 +3818,18 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_stats_set_value duckdb_ext_api.duckdb_v2_stats_set_value
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_dictionary_create duckdb_ext_api.duckdb_v2_dictionary_create
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_dictionary_destroy duckdb_ext_api.duckdb_v2_dictionary_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_dictionary_get_vector duckdb_ext_api.duckdb_v2_dictionary_get_vector
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vector_dictionary duckdb_ext_api.duckdb_v2_vector_dictionary
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_aggregate_function_get_generic_property                                                              \
