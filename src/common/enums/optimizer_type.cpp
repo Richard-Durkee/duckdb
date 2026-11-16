@@ -73,6 +73,7 @@ static const DefaultOptimizerType internal_optimizer_types[] = {
     {"join_to_semi_join", OptimizerType::JOIN_TO_SEMI_JOIN},
     {"group_by_top_key", OptimizerType::GROUP_BY_TOP_KEY},
     {"constant_propagation", OptimizerType::CONSTANT_PROPAGATION},
+    {"group_key_encoding", OptimizerType::GROUP_KEY_ENCODING},
     {nullptr, OptimizerType::INVALID}};
 
 string OptimizerTypeToString(OptimizerType type) {
