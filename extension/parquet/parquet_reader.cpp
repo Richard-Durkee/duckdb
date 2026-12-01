@@ -2104,7 +2104,7 @@ void ParquetReader::PrepareRowGroupBuffer(ClientContext &context, ParquetReaderS
 			if (prune_result == FilterPropagateResult::FILTER_ALWAYS_FALSE ||
 			    prune_result == FilterPropagateResult::FILTER_FALSE_OR_NULL) {
 				// this effectively will skip this chunk - count the skipped rows towards the progress
-				rows_read += row_group_num_rows - state.offset_in_group;
+				rows_read += RowsInSlice(state, state.offset_in_group, row_group_num_rows);
 				state.offset_in_group = group.num_rows;
 				return;
 			}
@@ -2487,7 +2487,7 @@ void ParquetReader::PreparePageIndexInternal(ClientContext &context, ParquetRead
 	}
 	if (row_ranges.empty()) {
 		// no page of the row group can hold a match: skip the row group
-		rows_read += row_group_num_rows - state.offset_in_group;
+		rows_read += RowsInSlice(state, state.offset_in_group, row_group_num_rows);
 		state.offset_in_group = row_group_num_rows;
 		return;
 	}
@@ -2507,7 +2507,7 @@ idx_t ParquetReader::SkipToPageIndexRows(ParquetReaderScanState &state) {
 	}
 	if (range_idx == ranges.size()) {
 		// no rows that may match are left: skip the rest of the row group
-		rows_read += group_num_rows - state.offset_in_group;
+		rows_read += RowsInSlice(state, state.offset_in_group, group_num_rows);
 		state.offset_in_group = group_num_rows;
 		return 0;
 	}
@@ -2518,7 +2518,7 @@ idx_t ParquetReader::SkipToPageIndexRows(ParquetReaderScanState &state) {
 		for (idx_t i = 0; i < column_ids.size(); i++) {
 			state.GetColumnReader(MultiFileLocalIndex(i)).Skip(skip_count);
 		}
-		rows_read += skip_count;
+		rows_read += RowsInSlice(state, state.offset_in_group, state.offset_in_group + skip_count);
 		state.offset_in_group += skip_count;
 	}
 	// stay within the range, so that no page that was ruled out is touched
@@ -2534,8 +2534,25 @@ static idx_t RowSliceBoundary(idx_t num_rows, idx_t slice_idx, idx_t slice_count
 	return boundary - boundary % STANDARD_VECTOR_SIZE;
 }
 
+void ParquetReader::SetSliceBounds(ParquetReaderScanState &state) {
+	state.slice_begin = 0;
+	state.slice_end = NumericLimits<idx_t>::Maximum();
+	if (state.slice_count > 1) {
+		const auto num_rows = NumericCast<idx_t>(GetGroup(state).num_rows);
+		state.slice_begin = RowSliceBoundary(num_rows, state.slice_index, state.slice_count);
+		state.slice_end = RowSliceBoundary(num_rows, state.slice_index + 1, state.slice_count);
+	}
+}
+
+idx_t ParquetReader::RowsInSlice(const ParquetReaderScanState &state, idx_t from, idx_t to) const {
+	const auto begin = MaxValue(from, state.slice_begin);
+	const auto end = MinValue(to, state.slice_end);
+	return end > begin ? end - begin : 0;
+}
+
 idx_t ParquetReader::RowGroupSliceCapacity() const {
 	static constexpr idx_t MIN_SLICE_ROWS = 64 * STANDARD_VECTOR_SIZE;
+	static constexpr int64_t MAX_UNINDEXED_CHUNK_BYTES = 1 << 20;
 	auto &row_groups = GetFileMetadata()->row_groups;
 	if (row_groups.empty() || parquet_options.encryption_config) {
 		return 1;
@@ -2543,7 +2560,9 @@ idx_t ParquetReader::RowGroupSliceCapacity() const {
 	idx_t min_rows = NumericLimits<idx_t>::Maximum();
 	for (auto &row_group : row_groups) {
 		for (auto &column_chunk : row_group.columns) {
-			if (!ParquetPageIndexUtils::HasOffsetIndex(column_chunk)) {
+			// a small chunk without an OffsetIndex, e.g. one page, is cheap for every slice to read whole
+			if (!ParquetPageIndexUtils::HasOffsetIndex(column_chunk) &&
+			    column_chunk.meta_data.total_compressed_size > MAX_UNINDEXED_CHUNK_BYTES) {
 				return 1;
 			}
 		}
@@ -2569,7 +2588,7 @@ void ParquetReader::ApplyRowSlice(ParquetReaderScanState &state) {
 		return;
 	}
 	auto skip_row_group = [&]() {
-		rows_read += num_rows - state.offset_in_group;
+		rows_read += RowsInSlice(state, state.offset_in_group, num_rows);
 		state.offset_in_group = num_rows;
 	};
 	const auto begin = RowSliceBoundary(num_rows, state.slice_index, state.slice_count);
@@ -3000,6 +3019,7 @@ ParquetPrefetchStrategy ParquetReader::RegisterRowGroupReads(ClientContext &cont
 	const bool log_prefetch =
 	    Logger::Get(context).ShouldLog(ParquetPrefetchLogType::NAME, ParquetPrefetchLogType::LEVEL);
 	state.offset_in_group = 0;
+	SetSliceBounds(state);
 	ParquetPrefetchStrategy strategy = ParquetPrefetchStrategy::NONE;
 
 	auto &trans = reinterpret_cast<ThriftFileTransport &>(*state.thrift_file_proto->getTransport());
@@ -3016,7 +3036,7 @@ ParquetPrefetchStrategy ParquetReader::RegisterRowGroupReads(ClientContext &cont
 	auto &group = GetGroup(state);
 	// rule the row group out on the statistics of all filters before any column reads a Bloom filter
 	if (filters && group.num_rows > 0 && FiltersExcludeRowGroup(context, state, false)) {
-		rows_read += NumericCast<idx_t>(group.num_rows);
+		rows_read += RowsInSlice(state, 0, NumericCast<idx_t>(group.num_rows));
 		state.offset_in_group = NumericCast<idx_t>(group.num_rows);
 	}
 	// several readers can read the same column chunk (e.g. two fields of one variant column), count each chunk once
@@ -3283,7 +3303,7 @@ AsyncResult ParquetReader::Process(ClientContext &context, ParquetReaderScanStat
 	const idx_t group_num_rows = GetGroup(state).num_rows;
 	// Queued row groups may predate the current dynamic filter. Do not revisit a partially decoded chunk.
 	if (state.offset_in_group == 0 && !state.resuming_payload && FiltersExcludeRowGroup(context, state, true)) {
-		rows_read += group_num_rows;
+		rows_read += RowsInSlice(state, 0, group_num_rows);
 		state.offset_in_group = group_num_rows;
 	}
 	auto scan_count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, group_num_rows - state.offset_in_group);

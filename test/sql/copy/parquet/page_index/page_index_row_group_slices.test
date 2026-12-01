@@ -1,0 +1,119 @@
+# name: test/sql/copy/parquet/page_index/page_index_row_group_slices.test
+# description: A file with fewer row groups than threads is split into slices of rows that are read in parallel
+# group: [page_index]
+
+require parquet
+
+# a slice has at least 64 vectors, and the number of slices below assumes the default vector size
+require vector_size 2048
+
+statement ok
+SET threads = 16;
+
+# one row group of 1.2M rows with a page index: at most 9 slices of at least 131072 rows
+statement ok
+COPY (SELECT i AS id, (i // 1000)::INT AS grp, (i % 7)::INT AS m, md5(i::VARCHAR) AS s FROM range(1200000) t(i))
+TO '{TEST_DIR}/row_group_slices_one.parquet' (ROW_GROUP_SIZE 1200000, DATA_PAGE_SIZE_LIMIT 16384, WRITE_PAGE_INDEX true);
+
+# two row groups of about 600000 rows with a page index: 4 slices each
+# a column chunk of a single page has no page index, so the pages are kept small
+statement ok
+COPY (SELECT i AS id, (i // 1000)::INT AS grp, (i % 7)::INT AS m, md5(i::VARCHAR) AS s FROM range(1200000) t(i))
+TO '{TEST_DIR}/row_group_slices_two.parquet' (ROW_GROUP_SIZE 600000, DATA_PAGE_SIZE_LIMIT 16384, WRITE_PAGE_INDEX true);
+
+# the same rows without a page index
+statement ok
+COPY (SELECT i AS id, (i // 1000)::INT AS grp, (i % 7)::INT AS m, md5(i::VARCHAR) AS s FROM range(1200000) t(i))
+TO '{TEST_DIR}/row_group_slices_none.parquet' (ROW_GROUP_SIZE 1200000, DATA_PAGE_SIZE_LIMIT 16384);
+
+# row groups, column chunks, and column chunks with an OffsetIndex
+query III
+SELECT count(DISTINCT row_group_id), count(*), count(offset_index_offset) FROM parquet_metadata('{TEST_DIR}/row_group_slices_one.parquet')
+----
+1	4	4
+
+query III
+SELECT count(DISTINCT row_group_id), count(*), count(offset_index_offset) FROM parquet_metadata('{TEST_DIR}/row_group_slices_two.parquet')
+----
+2	8	8
+
+query III
+SELECT count(DISTINCT row_group_id), count(*), count(offset_index_offset) FROM parquet_metadata('{TEST_DIR}/row_group_slices_none.parquet')
+----
+1	4	0
+
+# the number of slices that are read
+statement ok
+CALL enable_logging('PhysicalOperator');
+
+statement ok
+SELECT sum(id) FROM '{TEST_DIR}/row_group_slices_one.parquet';
+
+statement ok
+SELECT sum(id) FROM '{TEST_DIR}/row_group_slices_two.parquet';
+
+statement ok
+SELECT sum(id) FROM '{TEST_DIR}/row_group_slices_none.parquet';
+
+statement ok
+CALL disable_logging();
+
+query II
+SELECT regexp_extract(info['file'], 'row_group_slices_(one|two|none)', 1) AS file, count(*) FROM duckdb_logs_parsed('PhysicalOperator')
+WHERE class = 'ParquetReader' AND event = 'ReadRowGroup' GROUP BY file ORDER BY file
+----
+none	1
+one	9
+two	8
+
+statement ok
+CALL truncate_duckdb_logs();
+
+foreach file one two none
+
+query I
+SELECT count(*) = 1200000 AND sum(id) = (SELECT sum(i) FROM range(1200000) t(i)) AND min(id) = 0 AND max(id) = 1199999
+    AND sum(grp) = (SELECT sum(i // 1000) FROM range(1200000) t(i)) AND sum(m) = (SELECT sum(i % 7) FROM range(1200000) t(i))
+FROM '{TEST_DIR}/row_group_slices_${file}.parquet'
+----
+true
+
+# a selective filter
+query III
+SELECT count(*), min(id), max(id) FROM '{TEST_DIR}/row_group_slices_${file}.parquet' WHERE grp BETWEEN 700 AND 702
+----
+3000	700000	702999
+
+# a filter on a string column that every slice evaluates
+query I
+SELECT count(*) = (SELECT count(*) FROM range(1200000) t(i) WHERE md5(i::VARCHAR) LIKE '%ab%' AND i % 7 > 2)
+FROM '{TEST_DIR}/row_group_slices_${file}.parquet' WHERE s LIKE '%ab%' AND m > 2
+----
+true
+
+# the rows arrive in file order
+statement ok
+CREATE OR REPLACE TABLE ordered AS SELECT id, s FROM '{TEST_DIR}/row_group_slices_${file}.parquet';
+
+query I
+SELECT count(*) FROM ordered WHERE id != rowid
+----
+0
+
+statement ok
+DROP TABLE ordered;
+
+# the same answers on one thread
+statement ok
+SET threads = 1;
+
+query I
+SELECT count(*) = (SELECT count(*) FROM range(1200000) t(i) WHERE md5(i::VARCHAR) LIKE '%ab%' AND i % 7 > 2)
+FROM '{TEST_DIR}/row_group_slices_${file}.parquet' WHERE s LIKE '%ab%' AND m > 2
+----
+true
+
+statement ok
+SET threads = 16;
+
+endloop

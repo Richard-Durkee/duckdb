@@ -269,6 +269,9 @@ public:
 	//! When a row group is split across threads: this scan reads slice slice_index of slice_count of its rows
 	idx_t slice_index = 0;
 	idx_t slice_count = 1;
+	//! The rows of the current row group that belong to this scan's slice, for the progress
+	idx_t slice_begin = 0;
+	idx_t slice_end = NumericLimits<idx_t>::Maximum();
 
 	//! (optional) pointer to the PhysicalOperator for logging
 	optional_ptr<const PhysicalOperator> op;
@@ -522,6 +525,10 @@ private:
 	void PreparePageIndexInternal(ClientContext &context, ParquetReaderScanState &state);
 	//! Restricts the scan of a row group that is split across threads to its slice of the rows, through the page index
 	void ApplyRowSlice(ParquetReaderScanState &state);
+	//! Sets the rows of the row group that belong to the slice of this scan
+	void SetSliceBounds(ParquetReaderScanState &state);
+	//! The rows of [from, to) that belong to the slice of this scan, which is what its progress counts
+	idx_t RowsInSlice(const ParquetReaderScanState &state, idx_t from, idx_t to) const;
 
 public:
 	//! The most slices a row group of this file can be split into: files whose column chunks all have an OffsetIndex
