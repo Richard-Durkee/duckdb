@@ -1,0 +1,128 @@
+# name: test/sql/storage/external_file_cache/external_file_cache_small_row_groups.test
+# description: Test that scans of files with small row groups read cache blocks, unless that fetches many unscanned bytes
+# group: [external_file_cache]
+
+require parquet
+
+statement ok
+set cache_local_files=true;
+
+statement ok
+set enable_external_file_cache=true;
+
+# the files are written during the test, which the cache only serves when it does not validate local files
+statement ok
+set validate_external_file_cache='VALIDATE_REMOTE';
+
+statement ok
+set threads=1;
+
+statement ok
+set external_file_cache_local_max_block_size=1048576;
+
+# every file is read once, so that the reads of a query never hit the blocks of an earlier one
+statement ok
+create table narrow as select i, (hash(i) % 251)::UTINYINT h, (hash(i + 1) % 251)::UTINYINT h2 from range(1000000) t(i);
+
+statement ok
+create table wide as select i c0, (hash(i) % 251)::UTINYINT c1, (hash(i + 1) % 251)::UTINYINT c2,
+(hash(i + 2) % 251)::UTINYINT c3, (hash(i + 3) % 251)::UTINYINT c4, (hash(i + 4) % 251)::UTINYINT c5,
+(hash(i + 5) % 251)::UTINYINT c6, (hash(i + 6) % 251)::UTINYINT c7, (hash(i + 7) % 251)::UTINYINT c8,
+(hash(i + 8) % 251)::UTINYINT c9 from range(1000000) t(i);
+
+# 489 row groups of 2048 rows, a few KiB per column each, and files that are several blocks large
+statement ok
+copy narrow to '{TEST_DIR}/narrow_auto.parquet' (row_group_size 2048);
+
+statement ok
+copy narrow to '{TEST_DIR}/narrow_exact.parquet' (row_group_size 2048);
+
+statement ok
+copy wide to '{TEST_DIR}/wide_auto.parquet' (row_group_size 2048);
+
+query III
+select num_row_groups, file_size_bytes > 4 * 1048576, footer_size < 1048576
+from parquet_file_metadata('{TEST_DIR}/narrow_auto.parquet');
+----
+489	true	true
+
+query III
+select num_row_groups, file_size_bytes > 4 * 1048576, footer_size < 1048576
+from parquet_file_metadata('{TEST_DIR}/wide_auto.parquet');
+----
+489	true	true
+
+# all columns of the narrow file are scanned, so that its row groups are read through the blocks of the cache
+statement ok
+CALL enable_logging('FileSystem');
+
+query II
+select count(*), sum(i) from '{TEST_DIR}/narrow_auto.parquet' where h2 = 7 and h = 7;
+----
+16	7367598
+
+statement ok
+CALL disable_logging();
+
+# one read per block of the file, and the reads of the footer
+query I
+select count(*) <= (select ceil(file_size_bytes / 1048576.0) + 2 from parquet_file_metadata('{TEST_DIR}/narrow_auto.parquet'))
+from duckdb_logs_parsed('FileSystem') where op = 'READ' and path like '%narrow_auto.parquet';
+----
+true
+
+# the cached blocks serve the whole file
+query II
+select count(*), sum(i) from '{TEST_DIR}/narrow_auto.parquet' where h = 7;
+----
+4073	2026669125
+
+# EXACT reads every row group on its own
+statement ok
+set external_file_cache_request_sizing='EXACT';
+
+statement ok
+CALL enable_logging('FileSystem');
+
+query II
+select count(*), sum(i) from '{TEST_DIR}/narrow_exact.parquet' where h2 = 7 and h = 7;
+----
+16	7367598
+
+statement ok
+CALL disable_logging();
+
+query I
+select count(*) >= 489 from duckdb_logs_parsed('FileSystem')
+where op = 'READ' and path like '%narrow_exact.parquet';
+----
+true
+
+statement ok
+set external_file_cache_request_sizing='AUTO';
+
+# only one of the ten columns of the wide file is scanned, so that the blocks would fetch ten times the bytes
+statement ok
+CALL enable_logging('FileSystem');
+
+query I
+select sum(c1) from '{TEST_DIR}/wide_auto.parquet';
+----
+124867476
+
+statement ok
+CALL disable_logging();
+
+# the scan keeps its exact reads of the scanned column, one per row group, instead of the blocks around them
+query I
+select count(*) >= 489 from duckdb_logs_parsed('FileSystem') where op = 'READ' and path like '%wide_auto.parquet';
+----
+true
+
+# and reads the footer and the scanned column only
+query I
+select sum(bytes::BIGINT) <= (select sum(total_compressed_size) from parquet_metadata('{TEST_DIR}/wide_auto.parquet')
+                              where path_in_schema = 'c1') + (select footer_size + 16384 from parquet_file_metadata('{TEST_DIR}/wide_auto.parquet'))
+from duckdb_logs_parsed('FileSystem') where op = 'READ' and path like '%wide_auto.parquet';
+----
+true

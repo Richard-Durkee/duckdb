@@ -567,6 +567,10 @@ private:
 	                                                    uint16_t column_ordinal, uint16_t page_ordinal) const;
 	//! Immutable merged statistics for a column in this reader's physical schema.
 	optional_ptr<const BaseStatistics> GetColumnStatistics(const ParquetColumnSchema &schema) const;
+	//! Whether the scan reads aligned cache blocks (RequestSizing::BY_CACHE) instead of exact ranges: when the row
+	//! groups are small, a block replaces the requests of several of them, provided that it does not fetch much more
+	//! than the scanned columns
+	bool ShouldReadCacheBlocks() const;
 	//! Open a file handle for scanning, resolving the open flags from the prefetch mode
 	unique_ptr<CachingFileHandle> OpenScanHandle(ClientContext &context) const;
 	//! Initialize the shared scan handle, including when pre-opening it for read-ahead

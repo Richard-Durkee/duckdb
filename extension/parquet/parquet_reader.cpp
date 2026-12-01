@@ -2542,9 +2542,61 @@ ParquetScanFilter::ParquetScanFilter(ProjectionIndex filter_idx, TableFilter &fi
 ParquetScanFilter::~ParquetScanFilter() {
 }
 
+//! Reading the aligned blocks of the external file cache replaces the per row group reads of small row groups. This
+//! reuses the cache's grid, which also serves the other threads, instead of merging reads across row groups.
+//! A cache block must cover at least this many row groups, so that reading it saves at least 75% of the requests
+static constexpr idx_t CACHE_BLOCK_MIN_ROW_GROUPS = 4;
+//! Reading blocks also fetches the columns that are not scanned. The file may be at most this many times the scanned
+//! bytes, so that a scan of a few columns of a wide file keeps its exact reads.
+static constexpr idx_t CACHE_BLOCK_MAX_BYTES_AMPLIFICATION = 2;
+
+//! Sums the compressed size of the column chunks that a read of this column touches
+static void AddColumnChunkBytes(const ParquetColumnSchema &schema, const ParquetRowGroup &group, idx_t &result) {
+	if (!schema.children.empty()) {
+		for (auto &child : schema.children) {
+			AddColumnChunkBytes(child, group, result);
+		}
+	} else if (schema.column_index < group.columns.size()) {
+		result += NumericCast<idx_t>(group.columns[schema.column_index].meta_data.total_compressed_size);
+	}
+}
+
+bool ParquetReader::ShouldReadCacheBlocks() const {
+	auto &row_groups = GetFileMetadata()->row_groups;
+	if (row_groups.empty() || !file_handle->ReadsAreCached()) {
+		return false;
+	}
+	const auto file_size = file_handle->GetFileSize();
+	if (file_size / row_groups.size() * CACHE_BLOCK_MIN_ROW_GROUPS > file_handle->GetCacheBlockSize()) {
+		return false;
+	}
+	// the scanned bytes are those of the whole top-level columns, they do not account for pages that filters skip
+	set<idx_t> scanned_columns;
+	for (idx_t i = 0; i < column_indexes.size(); i++) {
+		auto expression = expression_map.find(ProjectionIndex(i));
+		if (expression == expression_map.end()) {
+			scanned_columns.insert(column_indexes[i].GetPrimaryIndex());
+			continue;
+		}
+		for (auto &index : expression->second.column_indexes) {
+			scanned_columns.insert(index.GetPrimaryIndex());
+		}
+	}
+	idx_t scanned_bytes = 0;
+	for (auto column_id : scanned_columns) {
+		if (column_id >= root_schema->children.size()) {
+			continue;
+		}
+		for (auto &group : row_groups) {
+			AddColumnChunkBytes(root_schema->children[column_id], group, scanned_bytes);
+		}
+	}
+	return scanned_bytes > 0 && file_size <= scanned_bytes * CACHE_BLOCK_MAX_BYTES_AMPLIFICATION;
+}
+
 unique_ptr<CachingFileHandle> ParquetReader::OpenScanHandle(ClientContext &context) const {
 	auto flags = FileFlags::FILE_FLAGS_READ;
-	flags.SetRequestSizing(RequestSizing::BY_READER);
+	flags.SetRequestSizing(ShouldReadCacheBlocks() ? RequestSizing::BY_CACHE : RequestSizing::BY_READER);
 	if (ShouldAndCanPrefetch(context, *file_handle)) {
 		flags |= FileFlags::FILE_FLAGS_PARALLEL_ACCESS;
 		if (file_handle->IsRemoteFile()) {
