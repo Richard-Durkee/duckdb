@@ -605,6 +605,39 @@ TEST_CASE("A failed COPY to remote storage keeps its outputs", "[api][copy]") {
 	REQUIRE(counting.removed_files == 0);
 }
 
+TEST_CASE("A file that the caller knows is new is removed after failure on remote storage", "[api][copy]") {
+	DuckDB db(nullptr);
+	Connection connection(db);
+	auto &fs = FileSystem::GetFileSystem(*connection.context);
+	auto counting_fs = make_uniq<ExistenceCountingFileSystem>();
+	auto &counting = *counting_fs;
+	fs.RegisterSubSystem(std::move(counting_fs));
+
+	// without the hint a remote file is kept
+	{
+		CopyOutputLifecycle lifecycle(*connection.context);
+		lifecycle.RegisterFile("s3://existence-check-test/unknown_0");
+	}
+	REQUIRE(counting.removed_files == 0);
+
+	// with it the file is removed, and nothing asks whether it exists
+	{
+		CopyOutputLifecycle lifecycle(*connection.context);
+		lifecycle.RegisterFile("s3://existence-check-test/created_0", true);
+		lifecycle.RegisterFile("s3://existence-check-test/created_1", true);
+	}
+	REQUIRE(counting.removed_files == 2);
+	REQUIRE(counting.existence_checks == 0);
+
+	// a query that succeeded keeps its files
+	{
+		CopyOutputLifecycle lifecycle(*connection.context);
+		lifecycle.RegisterFile("s3://existence-check-test/created_2", true);
+		lifecycle.MarkSuccessful();
+	}
+	REQUIRE(counting.removed_files == 2);
+}
+
 TEST_CASE("COPY output lifecycle removes owned files after failure", "[api][copy]") {
 	DuckDB db(nullptr);
 	Connection connection(db);

@@ -29,7 +29,10 @@ public:
 	~CopyOutputLifecycle();
 
 public:
-	void RegisterFile(string path) DUCKDB_EXCLUDES(lock);
+	//! Registers an output file. Whether a failed query removes it depends on whether the query created it, which
+	//! costs a request per file to check on a remote filesystem, so a remote file is kept. A caller that knows the
+	//! file is new (created_by_query) skips the check, and the file is removed on failure everywhere.
+	void RegisterFile(string path, bool created_by_query = false) DUCKDB_EXCLUDES(lock);
 	void RegisterCreatedDirectory(string path) DUCKDB_EXCLUDES(lock);
 	void MarkSuccessful() noexcept DUCKDB_EXCLUDES(lock);
 

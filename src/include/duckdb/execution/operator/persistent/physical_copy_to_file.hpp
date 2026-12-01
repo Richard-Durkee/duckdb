@@ -141,6 +141,12 @@ public:
 
 	//! Whether to write to a temp file before writing to the file at "file_path"
 	bool use_tmp_file;
+	//! Whether the files written by this operator are always new, so that a failed query removes them even when
+	//! they are remote. Otherwise a remote file is kept, because the query cannot tell that it created it.
+	//! The code that plans the operator sets it: no COPY option does. It must only be set when every output path is
+	//! known not to exist before the query (for example a unique name per file). A failed query removes the files it
+	//! registered without checking, so an existing file with the same name would be removed too.
+	bool remove_files_on_failure = false;
 	//! What to do when the "file_path" conflicts with an existing file
 	CopyOverwriteMode overwrite_mode;
 	//! What to return, e.g., number of written rows
