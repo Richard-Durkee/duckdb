@@ -92,6 +92,8 @@ public:
 	DUCKDB_API bool OnDiskFile();
 	//! Whether reads through this handle go through the external file cache (enabled, file cacheable, metadata valid)
 	DUCKDB_API bool ReadsAreCached();
+	//! The maximum size of a cache block of this file, i.e. the size of the aligned reads of RequestSizing::BY_CACHE
+	DUCKDB_API idx_t GetCacheBlockSize() const;
 	DUCKDB_API bool TryGetNetworkThroughput(NetworkThroughputEstimate &result);
 	//! The number of small cached blocks of this file whose data is still available (resident or spilled) that
 	//! overlap [location, location + nr_bytes); 0 without a cache

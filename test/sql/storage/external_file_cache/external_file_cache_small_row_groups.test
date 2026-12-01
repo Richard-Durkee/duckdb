@@ -1,0 +1,51 @@
+# name: test/sql/storage/external_file_cache/external_file_cache_small_row_groups.test
+# description: Test that scans of files with small row groups read cache blocks instead of one request per row group
+# group: [external_file_cache]
+
+require parquet
+
+statement ok
+set cache_local_files=true;
+
+statement ok
+set enable_external_file_cache=true;
+
+statement ok
+set threads=1;
+
+statement ok
+set external_file_cache_local_max_block_size=1048576;
+
+# about 500 row groups of a few KiB each, whose statistics cannot prune any of them
+statement ok
+copy (select i, (hash(i) % 251)::UTINYINT h, (hash(i + 1) % 251)::UTINYINT h2 from range(1000000) t(i))
+to '{TEST_DIR}/small_row_groups.parquet' (row_group_size 2048);
+
+query I
+select count(*) > 400 from parquet_metadata('{TEST_DIR}/small_row_groups.parquet') where path_in_schema = 'h';
+----
+true
+
+statement ok
+CALL enable_logging('FileSystem');
+
+query II
+select count(*), sum(i) from '{TEST_DIR}/small_row_groups.parquet' where h2 = 7 and h = 7;
+----
+16	7367598
+
+statement ok
+CALL disable_logging();
+
+# the row groups share the blocks of the cache, they do not read once per row group
+query I
+select count(*) < 50 from duckdb_logs_parsed('FileSystem')
+where op = 'READ' and path like '%small_row_groups.parquet';
+----
+true
+
+# the cached blocks serve the whole file
+query II
+select count(*), sum(i) from '{TEST_DIR}/small_row_groups.parquet' where h = 7;
+----
+4073	2026669125

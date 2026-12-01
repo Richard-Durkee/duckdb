@@ -567,6 +567,7 @@ private:
 	                                                    uint16_t column_ordinal, uint16_t page_ordinal) const;
 	optional_ptr<const BaseStatistics> GetVariantStats(const ParquetColumnSchema &schema) const;
 	//! Open a file handle for scanning, resolving the open flags from the prefetch mode
+	bool ShouldReadCacheBlocks() const;
 	unique_ptr<CachingFileHandle> OpenScanHandle(ClientContext &context) const;
 	//! Initialize the shared scan handle, including when pre-opening it for read-ahead
 	void InitializeScanHandle(ClientContext &context) const;

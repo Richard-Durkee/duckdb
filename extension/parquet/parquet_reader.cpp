@@ -2552,9 +2552,24 @@ ParquetScanFilter::ParquetScanFilter(ProjectionIndex filter_idx, TableFilter &fi
 ParquetScanFilter::~ParquetScanFilter() {
 }
 
+//! Whether the scan should read the aligned cache blocks around its reads instead of exactly the bytes it needs. When
+//! the row groups are small, every one of them costs its own requests while a block spans many of them: the blocks
+//! are fetched once and the following row groups are served from the cache, also across threads.
+bool ParquetReader::ShouldReadCacheBlocks() const {
+	const auto num_row_groups = GetFileMetadata()->row_groups.size();
+	if (num_row_groups == 0 || !file_handle->ReadsAreCached()) {
+		return false;
+	}
+	// the average row group has to be small enough that a block covers several of them, otherwise the bytes of the
+	// columns that are not scanned cost more than the requests that are saved
+	static constexpr idx_t ROW_GROUPS_PER_BLOCK = 4;
+	const auto average_row_group_size = file_handle->GetFileSize() / num_row_groups;
+	return average_row_group_size * ROW_GROUPS_PER_BLOCK <= file_handle->GetCacheBlockSize();
+}
+
 unique_ptr<CachingFileHandle> ParquetReader::OpenScanHandle(ClientContext &context) const {
 	auto flags = FileFlags::FILE_FLAGS_READ;
-	flags.SetRequestSizing(RequestSizing::BY_READER);
+	flags.SetRequestSizing(ShouldReadCacheBlocks() ? RequestSizing::BY_CACHE : RequestSizing::BY_READER);
 	if (ShouldAndCanPrefetch(context, *file_handle)) {
 		flags |= FileFlags::FILE_FLAGS_PARALLEL_ACCESS;
 		if (file_handle->IsRemoteFile()) {

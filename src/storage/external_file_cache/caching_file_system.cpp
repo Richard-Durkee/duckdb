@@ -412,6 +412,10 @@ bool CachingFileHandle::ReadsAreCached() {
 	return external_file_cache.IsEnabled() && external_file_cache.ShouldCacheFile(path.path) && CanUseCache();
 }
 
+idx_t CachingFileHandle::GetCacheBlockSize() const {
+	return external_file_cache.GetCacheMaxBlockSize(path.path);
+}
+
 FileBufferHandleGroup CachingFileHandle::Read(const idx_t nr_bytes, const idx_t location) {
 	static const vector<pair<idx_t, idx_t>> no_absorb_ranges;
 	return Read(nr_bytes, location, no_absorb_ranges);
