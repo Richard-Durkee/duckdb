@@ -2525,6 +2525,112 @@ idx_t ParquetReader::SkipToPageIndexRows(ParquetReaderScanState &state) {
 	return MinValue<idx_t>(STANDARD_VECTOR_SIZE, range.end - state.offset_in_group);
 }
 
+//! The first row of slice slice_idx when num_rows rows are split into slice_count slices, aligned to the vector size
+static idx_t RowSliceBoundary(idx_t num_rows, idx_t slice_idx, idx_t slice_count) {
+	if (slice_idx >= slice_count) {
+		return num_rows;
+	}
+	auto boundary = num_rows * slice_idx / slice_count;
+	return boundary - boundary % STANDARD_VECTOR_SIZE;
+}
+
+idx_t ParquetReader::RowGroupSliceCapacity() const {
+	static constexpr idx_t MIN_SLICE_ROWS = 64 * STANDARD_VECTOR_SIZE;
+	auto &row_groups = GetFileMetadata()->row_groups;
+	if (row_groups.empty() || parquet_options.encryption_config) {
+		return 1;
+	}
+	idx_t min_rows = NumericLimits<idx_t>::Maximum();
+	for (auto &row_group : row_groups) {
+		for (auto &column_chunk : row_group.columns) {
+			if (!ParquetPageIndexUtils::HasOffsetIndex(column_chunk)) {
+				return 1;
+			}
+		}
+		min_rows = MinValue(min_rows, NumericCast<idx_t>(MaxValue<int64_t>(row_group.num_rows, 0)));
+	}
+	return MaxValue<idx_t>(min_rows / MIN_SLICE_ROWS, 1);
+}
+
+idx_t ParquetReader::RowGroupSlices(idx_t threads, idx_t capacity, idx_t row_group_count) {
+	if (row_group_count == 0 || row_group_count >= threads) {
+		return 1;
+	}
+	const auto wanted = (threads + row_group_count - 1) / row_group_count;
+	return MaxValue<idx_t>(MinValue(wanted, capacity), 1);
+}
+
+void ParquetReader::ApplyRowSlice(ParquetReaderScanState &state) {
+	if (state.slice_count <= 1) {
+		return;
+	}
+	const auto num_rows = NumericCast<idx_t>(GetGroup(state).num_rows);
+	if (state.offset_in_group == num_rows) {
+		return;
+	}
+	auto skip_row_group = [&]() {
+		rows_read += num_rows - state.offset_in_group;
+		state.offset_in_group = num_rows;
+	};
+	const auto begin = RowSliceBoundary(num_rows, state.slice_index, state.slice_count);
+	const auto end = RowSliceBoundary(num_rows, state.slice_index + 1, state.slice_count);
+	if (begin >= end) {
+		skip_row_group();
+		return;
+	}
+	auto &trans = reinterpret_cast<ThriftFileTransport &>(*state.thrift_file_proto->getTransport());
+	if (state.page_index.offset_indexes.empty()) {
+		auto &group = GetGroup(state);
+		unordered_set<idx_t> scanned_column_chunks;
+		for (idx_t i = 0; i < column_ids.size(); i++) {
+			state.GetColumnReader(MultiFileLocalIndex(i)).GatherColumnChunks(scanned_column_chunks);
+		}
+		idx_t index_begin = NumericLimits<idx_t>::Maximum();
+		idx_t index_end = 0;
+		for (auto column_chunk_idx : scanned_column_chunks) {
+			auto &column_chunk = group.columns[column_chunk_idx];
+			if (ParquetPageIndexUtils::HasOffsetIndex(column_chunk)) {
+				const auto chunk_begin = NumericCast<idx_t>(column_chunk.offset_index_offset);
+				index_begin = MinValue(index_begin, chunk_begin);
+				index_end = MaxValue(index_end, chunk_begin + NumericCast<idx_t>(column_chunk.offset_index_length));
+			}
+		}
+		if (index_end > trans.GetSize()) {
+			return;
+		}
+		if (index_end > index_begin && !TryAttachPageIndexBuffer(trans)) {
+			trans.Prefetch(index_begin, index_end - index_begin);
+		}
+		state.page_index.offset_indexes.resize(group.columns.size());
+		for (auto column_chunk_idx : scanned_column_chunks) {
+			auto &column_chunk = group.columns[column_chunk_idx];
+			if (!ParquetPageIndexUtils::HasOffsetIndex(column_chunk)) {
+				continue;
+			}
+			auto offset_index = make_uniq<duckdb_parquet::OffsetIndex>(state.page_index.arena);
+			ParquetPageIndexUtils::ReadOffsetIndex(*state.thrift_file_proto, column_chunk, *offset_index);
+			if (ParquetPageIndexUtils::OffsetIndexIsValid(*offset_index, num_rows, trans.GetSize(), column_chunk)) {
+				state.page_index.offset_indexes[column_chunk_idx] = std::move(offset_index);
+			}
+		}
+		trans.ClearPrefetch();
+	}
+	vector<ParquetPageRowRange> slice {{begin, end}};
+	auto row_ranges = state.page_index_active
+	                      ? ParquetPageIndexUtils::IntersectRowRanges(state.page_index.row_ranges, slice)
+	                      : std::move(slice);
+	if (row_ranges.empty()) {
+		skip_row_group();
+		return;
+	}
+	state.page_index.row_ranges = std::move(row_ranges);
+	state.page_index_active = true;
+	state.page_index_range_idx = 0;
+	for (idx_t i = 0; i < column_ids.size(); i++) {
+		state.GetColumnReader(MultiFileLocalIndex(i)).InitializePageIndex(state.page_index);
+	}
+}
+
 idx_t ParquetReader::NumRows() const {
 	return NumericCast<idx_t>(GetFileMetadata()->num_rows);
 }
@@ -2922,6 +3028,7 @@ ParquetPrefetchStrategy ParquetReader::RegisterRowGroupReads(ClientContext &cont
 	}
 	// the row group statistics could not rule the row group out - the page index may still rule out pages
 	PreparePageIndex(context, state);
+	ApplyRowSlice(state);
 	uint64_t to_scan_compressed_bytes = 0;
 	for (auto column_chunk : scanned_column_chunks) {
 		to_scan_compressed_bytes += NumericCast<uint64_t>(group.columns[column_chunk].meta_data.total_compressed_size);

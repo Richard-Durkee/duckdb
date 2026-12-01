@@ -266,6 +266,9 @@ public:
 	bool page_index_active = false;
 	//! The entry of page_index.row_ranges the scan is at
 	idx_t page_index_range_idx = 0;
+	//! When a row group is split across threads: this scan reads slice slice_index of slice_count of its rows
+	idx_t slice_index = 0;
+	idx_t slice_count = 1;
 
 	//! (optional) pointer to the PhysicalOperator for logging
 	optional_ptr<const PhysicalOperator> op;
@@ -517,6 +520,17 @@ private:
 	//! cannot be read or evaluated is ignored
 	void PreparePageIndex(ClientContext &context, ParquetReaderScanState &state);
 	void PreparePageIndexInternal(ClientContext &context, ParquetReaderScanState &state);
+	//! Restricts the scan of a row group that is split across threads to its slice of the rows, through the page index
+	void ApplyRowSlice(ParquetReaderScanState &state);
+
+public:
+	//! The most slices a row group of this file can be split into: files whose column chunks all have an OffsetIndex
+	idx_t RowGroupSliceCapacity() const;
+	//! The number of slices every row group is split into, so that a file with fewer row groups than threads still
+	//! keeps all threads busy
+	static idx_t RowGroupSlices(idx_t threads, idx_t capacity, idx_t row_group_count);
+
+private:
 	//! Serves the page index of the whole file from one buffer that is read once per reader and shared by every row
 	//! group and thread, when the index fits the transport's accepted column gap; returns false when it does not
 	bool TryAttachPageIndexBuffer(ThriftFileTransport &transport) const;

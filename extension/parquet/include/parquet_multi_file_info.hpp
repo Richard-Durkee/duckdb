@@ -56,6 +56,9 @@ struct ParquetReadGlobalState : public GlobalTableFunctionState {
 	}
 	//! Index of row group within file currently up for scanning
 	idx_t row_group_index;
+	//! The slice of the row group that is handed out next, and the number of slices per row group of this file
+	idx_t slice_index = 0;
+	idx_t slices_per_group = 0;
 	//! (Optional) pointer to physical operator performing the scan
 	optional_ptr<const PhysicalOperator> op;
 	//! Row groups read but not yet reported to the profiler
@@ -69,6 +72,8 @@ struct ParquetReadGlobalState : public GlobalTableFunctionState {
 struct ParquetReadLocalState : public LocalTableFunctionState {
 	ParquetReaderScanState scan_state;
 	idx_t group_index;
+	idx_t slice_index = 0;
+	idx_t slice_count = 1;
 };
 
 struct ParquetMultiFileInfo : MultiFileReaderInterface {
@@ -89,6 +94,8 @@ struct ParquetMultiFileInfo : MultiFileReaderInterface {
 	void GetBindInfo(const TableFunctionData &bind_data, BindInfo &info) override;
 	optional_idx MaxThreads(const MultiFileBindData &bind_data, const MultiFileGlobalState &global_state,
 	                        FileExpandResult expand_result) override;
+	optional_idx MaxThreads(ClientContext &context, const MultiFileBindData &bind_data,
+	                        const MultiFileGlobalState &global_state, FileExpandResult expand_result) override;
 	unique_ptr<GlobalTableFunctionState> InitializeGlobalState(ClientContext &context, MultiFileBindData &bind_data,
 	                                                           MultiFileGlobalState &global_state) override;
 	unique_ptr<LocalTableFunctionState> InitializeLocalState(ClientContext &, GlobalTableFunctionState &) override;

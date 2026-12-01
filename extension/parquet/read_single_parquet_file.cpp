@@ -3,6 +3,7 @@
 #include "parquet_multi_file_info.hpp"
 #include "duckdb/common/enum_util.hpp"
 #include "parquet_reader.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/once_flag.hpp"
 #include "duckdb/common/operator/add.hpp"
@@ -251,7 +252,10 @@ static unique_ptr<GlobalTableFunctionState> ReadSingleParquetFileInitGlobal(Clie
 		// by the caller, which outlives this scan
 		reader.deletion_filter = make_uniq<BorrowedDeleteFilter>(*file_input.deletion_filter);
 	}
-	result->max_threads = MaxValue<idx_t>(reader.NumRowGroups(), 1);
+	const auto row_groups = MaxValue<idx_t>(reader.NumRowGroups(), 1);
+	result->max_threads =
+	    row_groups * ParquetReader::RowGroupSlices(TaskScheduler::GetScheduler(context).NumberOfThreads(),
+	                                               reader.RowGroupSliceCapacity(), reader.NumRowGroups());
 	return std::move(result);
 }
 

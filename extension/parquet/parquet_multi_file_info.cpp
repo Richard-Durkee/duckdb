@@ -32,6 +32,7 @@
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parsed_expression.hpp"
 #include "parquet_column_schema.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 #include "parquet_file_metadata_cache.hpp"
 #include "parquet_reader.hpp"
 #include "parquet_types.h"
@@ -58,6 +59,7 @@ struct ParquetReadBindData : public TableFunctionData {
 	// These come from the initial_reader, but need to be stored in case the initial_reader is removed by a filter
 	idx_t initial_file_cardinality;
 	idx_t initial_file_row_groups;
+	idx_t initial_file_slice_capacity = 1;
 	idx_t initial_file_size = 0;
 	idx_t initial_file_data_size = 0;
 	idx_t explicit_cardinality = 0; // can be set to inject exterior cardinality knowledge (e.g. from a data lake)
@@ -75,6 +77,7 @@ struct ParquetReadBindData : public TableFunctionData {
 		auto result = make_uniq<ParquetReadBindData>();
 		result->initial_file_cardinality = initial_file_cardinality;
 		result->initial_file_row_groups = initial_file_row_groups;
+		result->initial_file_slice_capacity = initial_file_slice_capacity;
 		result->initial_file_size = initial_file_size;
 		result->initial_file_data_size = initial_file_data_size;
 		result->explicit_cardinality = explicit_cardinality;
@@ -443,12 +446,26 @@ optional_idx ParquetMultiFileInfo::MaxThreads(const MultiFileBindData &bind_data
 	return MaxValue(bind_data.initial_file_row_groups, static_cast<idx_t>(1));
 }
 
+optional_idx ParquetMultiFileInfo::MaxThreads(ClientContext &context, const MultiFileBindData &bind_data_p,
+                                              const MultiFileGlobalState &global_state,
+                                              FileExpandResult expand_result) {
+	auto result = MaxThreads(bind_data_p, global_state, expand_result);
+	if (!result.IsValid()) {
+		return result;
+	}
+	auto &bind_data = bind_data_p.bind_data->Cast<ParquetReadBindData>();
+	const auto threads = TaskScheduler::GetScheduler(context).NumberOfThreads();
+	return result.GetIndex() * ParquetReader::RowGroupSlices(threads, bind_data.initial_file_slice_capacity,
+	                                                         bind_data.initial_file_row_groups);
+}
+
 void ParquetMultiFileInfo::FinalizeBindData(MultiFileBindData &multi_file_data) {
 	auto &bind_data = multi_file_data.bind_data->Cast<ParquetReadBindData>();
 	if (multi_file_data.initial_reader) {
 		auto &initial_reader = multi_file_data.initial_reader->Cast<ParquetReader>();
 		bind_data.initial_file_cardinality = initial_reader.NumRows();
 		bind_data.initial_file_row_groups = initial_reader.NumRowGroups();
+		bind_data.initial_file_slice_capacity = initial_reader.RowGroupSliceCapacity();
 		bind_data.initial_file_size = initial_reader.GetFileSize();
 		bind_data.initial_file_data_size = initial_reader.GetDataSize();
 		if (bind_data.initial_file_data_size >= bind_data.initial_file_size) {
@@ -582,9 +599,18 @@ bool ParquetReader::TryInitializeScan(ClientContext &context, GlobalTableFunctio
 		// scanned all row groups in this file
 		return false;
 	}
+	if (gstate.slices_per_group == 0) {
+		gstate.slices_per_group = RowGroupSlices(TaskScheduler::GetScheduler(context).NumberOfThreads(),
+		                                         RowGroupSliceCapacity(), NumRowGroups());
+	}
 	// The current reader has rowgroups left to be scanned
 	lstate.group_index = gstate.row_group_index;
-	gstate.row_group_index++;
+	lstate.slice_index = gstate.slice_index;
+	lstate.slice_count = gstate.slices_per_group;
+	if (++gstate.slice_index >= gstate.slices_per_group) {
+		gstate.slice_index = 0;
+		gstate.row_group_index++;
+	}
 	return true;
 }
 
@@ -594,6 +620,8 @@ void ParquetReader::PrepareScan(ClientContext &context, GlobalTableFunctionState
 	auto &lstate = lstate_p.Cast<ParquetReadLocalState>();
 	lstate.scan_state.op = gstate.op;
 	InitializeScan(context, lstate.scan_state, lstate.group_index);
+	lstate.scan_state.slice_index = lstate.slice_index;
+	lstate.scan_state.slice_count = lstate.slice_count;
 }
 
 AsyncResult ParquetReader::ScheduleIO(ClientContext &context, GlobalTableFunctionState &gstate_p,
@@ -614,6 +642,8 @@ AsyncResult ParquetReader::ScheduleIO(ClientContext &context, GlobalTableFunctio
 void ParquetReader::FinishFile(ClientContext &context, GlobalTableFunctionState &gstate_p) {
 	auto &gstate = gstate_p.Cast<ParquetReadGlobalState>();
 	gstate.row_group_index = 0;
+	gstate.slice_index = 0;
+	gstate.slices_per_group = 0;
 }
 
 AsyncResult ParquetReader::Scan(ClientContext &context, GlobalTableFunctionState &gstate_p,
