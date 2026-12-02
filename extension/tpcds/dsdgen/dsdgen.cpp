@@ -505,7 +505,8 @@ struct DSDGenTableInserter {
 class TPCDSDSDGenGenerator : public DSDGenGenerator {
 public:
 	TPCDSDSDGenGenerator(Context &context, const DSDGenOptions &options)
-	    : scale(options.sf), connection(std::make_unique<Connection>(context.ConnectInTransaction())) {
+	    : scale(options.sf), seed(options.seed ? *options.seed : 0),
+	      connection(std::make_unique<Connection>(context.ConnectInTransaction())) {
 		ResolveTables(options);
 		// a step past the last one generates nothing, as in tpch's dbgen
 		if (!options.PartialGeneration() || *options.step < options.children) {
@@ -524,7 +525,7 @@ public:
 		    static_cast<idx_t>(std::max<int64_t>(1, threads.Cast(factory, factory.ParseType("BIGINT")).Get<int64_t>()));
 #endif
 		if (scale > 0) {
-			InitializeDSDgen(scale);
+			InitializeDSDgen(scale, 1, 1, seed);
 			PlanWork(options);
 		}
 		connection.reset();
@@ -679,7 +680,7 @@ private:
 		auto &work_item = work_items[item_idx];
 		auto buffers = std::make_unique<DSDGenItemBuffers>();
 		buffers->work_item = work_item;
-		InitializeDSDgen(scale, work_item.children, work_item.step + 1);
+		InitializeDSDgen(scale, work_item.children, work_item.step + 1, seed);
 		buffers->append_info.resize(DBGEN_VERSION);
 		for (int table_id = CALL_CENTER; table_id < DBGEN_VERSION; table_id++) {
 			if (!DSDGenPhysicalTableMatches(work_item.table_id, table_id)) {
@@ -842,6 +843,7 @@ private:
 
 private:
 	double scale;
+	int64_t seed;
 	idx_t thread_count = 1;
 	std::vector<std::string> table_names;
 	std::vector<std::unique_ptr<TPCDSTableLayout>> layouts;
@@ -875,6 +877,10 @@ void DSDGenWrapper::ValidateSteps(const DSDGenOptions &options) {
 	}
 	if (options.children > 1 && !options.step) {
 		ThrowInvalidInputError("Step must be defined when children are defined");
+	}
+	// the generator is a multiplicative congruential one modulo 2^31 - 1, which stays at 0 from a seed of 0
+	if (options.seed && (*options.seed == 0 || *options.seed >= static_cast<uint32_t>(INT_MAX))) {
+		ThrowInvalidInputError("seed must be between 1 and " + std::to_string(INT_MAX - 1));
 	}
 }
 

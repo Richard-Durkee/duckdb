@@ -76,6 +76,8 @@ void DsdgenBind(TableFunction::BindInput &input) {
 			options.children = CastArgument(factory, value, "UINTEGER").Get<uint32_t>();
 		} else if (name == "step") {
 			options.step = CastArgument(factory, value, "UINTEGER").Get<uint32_t>();
+		} else if (name == "seed") {
+			options.seed = CastArgument(factory, value, "UINTEGER").Get<uint32_t>();
 		} else {
 			return false;
 		}
@@ -269,8 +271,9 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	    .WithDocs([](FunctionDocs &docs) {
 		    docs.SetDescription(
 		        "Creates the TPC-DS tables and fills them with the data of a scale factor. Options: "
-		        "sf, catalog, schema, suffix, overwrite, keys, and children with step to generate one of "
-		        "that many parts of the data, appending to existing tables");
+		        "sf, catalog, schema, suffix, overwrite, keys, seed for a different dataset of the same scale "
+		        "factor, and children with step to generate one of that many parts of the data, appending to "
+		        "existing tables");
 	    })
 	    .SetBindCallback(DsdgenBind)
 	    .SetInitGlobalCallback(DsdgenInitGlobal)

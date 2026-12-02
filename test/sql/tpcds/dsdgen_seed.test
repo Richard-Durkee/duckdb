@@ -1,0 +1,87 @@
+# name: test/sql/tpcds/dsdgen_seed.test
+# description: dsdgen generates another dataset of the same scale factor for another seed
+# group: [tpcds]
+
+require tpcds
+
+statement error
+CALL dsdgen(sf=0.01, seed=0);
+----
+seed must be between 1 and 2147483646
+
+statement error
+CALL dsdgen(sf=0.01, seed=2147483647);
+----
+seed must be between 1 and 2147483646
+
+statement error
+CALL dsdgen(sf=0.01, seed=NULL);
+----
+Cannot use NULL as function argument
+
+statement ok
+SET threads=4
+
+# without a seed, and with the seed of the TPC-DS specification
+statement ok
+CALL dsdgen(sf=0.01);
+
+statement ok
+CALL dsdgen(sf=0.01, seed=19620718, suffix='_spec');
+
+# a seed gives the same data every time
+statement ok
+CALL dsdgen(sf=0.01, seed=1, suffix='_1');
+
+statement ok
+CALL dsdgen(sf=0.01, seed=1, suffix='_1b');
+
+statement ok
+CALL dsdgen(sf=0.01, seed=2, suffix='_2');
+
+# and the steps of a seed are the data of the seed
+loop i 0 3
+
+statement ok
+CALL dsdgen(sf=0.01, seed=1, children=3, step={i}, suffix='_1c');
+
+endloop
+
+foreach tbl call_center catalog_sales customer customer_address item promotion store store_returns store_sales web_sales
+
+query I
+SELECT (SELECT (count(*), sum(hash(t))) FROM {tbl} t) = (SELECT (count(*), sum(hash(t))) FROM {tbl}_spec t)
+----
+true
+
+query I
+SELECT (SELECT (count(*), sum(hash(t))) FROM {tbl}_1 t) = (SELECT (count(*), sum(hash(t))) FROM {tbl}_1b t)
+----
+true
+
+query I
+SELECT (SELECT (count(*), sum(hash(t))) FROM {tbl}_1 t) = (SELECT (count(*), sum(hash(t))) FROM {tbl}_1c t)
+----
+true
+
+query I
+SELECT (SELECT (count(*), sum(hash(t))) FROM {tbl} t) <> (SELECT (count(*), sum(hash(t))) FROM {tbl}_1 t)
+----
+true
+
+query I
+SELECT (SELECT (count(*), sum(hash(t))) FROM {tbl}_1 t) <> (SELECT (count(*), sum(hash(t))) FROM {tbl}_2 t)
+----
+true
+
+endloop
+
+# the tables without random columns do not depend on the seed
+foreach tbl customer_demographics date_dim time_dim income_band reason household_demographics
+
+query I
+SELECT (SELECT (count(*), sum(hash(t))) FROM {tbl} t) = (SELECT (count(*), sum(hash(t))) FROM {tbl}_1 t)
+----
+true
+
+endloop

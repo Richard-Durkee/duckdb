@@ -216,6 +216,7 @@ struct DBGenBindData {
 	std::string suffix;
 	uint32_t children = 1;
 	int step = -1;
+	uint64_t seed = 0;
 };
 
 //! A running dbgen call: the generator the scans of __tpch_dbgen_table read from
@@ -327,6 +328,7 @@ void DbgenBind(TableFunction::BindInput &input) {
 	if (data.children != 1 && data.step == -1) {
 		throw InvalidInputException("Step must be defined when children are defined");
 	}
+	data.seed = GetNamedArgument(input, "seed").Get<uint64_t>();
 	input.AddResultColumn("Success", input.GetContext().GetFactory().ParseType("BOOLEAN"));
 	// the call returns no rows: its threads, one per table being loaded, need not keep an order
 	input.SetOrderPreservation(OrderPreservation::NO_ORDER);
@@ -415,7 +417,7 @@ void DbgenInitGlobal(TableFunction::InitGlobalInput &input) {
 
 	auto run = std::make_shared<DBGenRun>();
 	run->generator = std::unique_ptr<tpch::DBGenGenerator>(
-	    new tpch::DBGenGenerator(data.sf, static_cast<int>(data.children), data.step));
+	    new tpch::DBGenGenerator(data.sf, static_cast<int>(data.children), data.step, data.seed));
 	for (idx_t table = 0; table < tpch::TPCH_TABLE_COUNT; table++) {
 		for (auto &item : run->generator->WorkItems(table)) {
 			run->total_rows += item.count;
@@ -789,6 +791,7 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	named(dbgen_signature, "suffix", "VARCHAR", Value::Create(factory, varchar_t("")));
 	named(dbgen_signature, "children", "UINTEGER", Value::Create(factory, uint32_t {1}));
 	named(dbgen_signature, "step", "UINTEGER", Value::Create(factory, DBGEN_NO_STEP));
+	named(dbgen_signature, "seed", "UBIGINT", Value::Create(factory, uint64_t {0}));
 	dbgen.GetDocs().SetDescription("Generates the TPC-H tables at the given scale factor");
 	extension.Register(dbgen);
 

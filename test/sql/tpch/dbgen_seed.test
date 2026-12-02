@@ -1,0 +1,77 @@
+# name: test/sql/tpch/dbgen_seed.test
+# description: dbgen generates another dataset of the same scale factor for another seed
+# group: [tpch]
+
+require tpch
+
+statement error
+CALL dbgen(sf=0.01, seed=NULL);
+----
+Cannot use NULL as function argument
+
+statement ok
+SET threads=4
+
+# seed 0 is the seed of the TPC-H specification, which is the default
+statement ok
+CALL dbgen(sf=0.01);
+
+statement ok
+CALL dbgen(sf=0.01, seed=0, suffix='_0');
+
+# a seed gives the same data every time
+statement ok
+CALL dbgen(sf=0.01, seed=1, suffix='_1');
+
+statement ok
+CALL dbgen(sf=0.01, seed=1, suffix='_1b');
+
+statement ok
+CALL dbgen(sf=0.01, seed=2, suffix='_2');
+
+# and the steps of a seed are the data of the seed
+loop i 0 3
+
+statement ok
+CALL dbgen(sf=0.01, seed=1, children=3, step={i}, suffix='_1c');
+
+endloop
+
+foreach tbl supplier customer part partsupp orders lineitem
+
+query I
+SELECT (SELECT (count(*), sum(hash(t))) FROM {tbl} t) = (SELECT (count(*), sum(hash(t))) FROM {tbl}_0 t)
+----
+true
+
+query I
+SELECT (SELECT (count(*), sum(hash(t))) FROM {tbl}_1 t) = (SELECT (count(*), sum(hash(t))) FROM {tbl}_1b t)
+----
+true
+
+query I
+SELECT (SELECT (count(*), sum(hash(t))) FROM {tbl}_1 t) = (SELECT (count(*), sum(hash(t))) FROM {tbl}_1c t)
+----
+true
+
+query I
+SELECT (SELECT (count(*), sum(hash(t))) FROM {tbl} t) <> (SELECT (count(*), sum(hash(t))) FROM {tbl}_1 t)
+----
+true
+
+query I
+SELECT (SELECT (count(*), sum(hash(t))) FROM {tbl}_1 t) <> (SELECT (count(*), sum(hash(t))) FROM {tbl}_2 t)
+----
+true
+
+endloop
+
+# the number of rows of a table does not depend on the seed
+foreach tbl supplier customer part partsupp orders region nation
+
+query I
+SELECT (SELECT count(*) FROM {tbl}) = (SELECT count(*) FROM {tbl}_1)
+----
+true
+
+endloop

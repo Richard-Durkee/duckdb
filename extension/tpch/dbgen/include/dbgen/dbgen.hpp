@@ -54,7 +54,8 @@ struct DBGenWorkItem {
 class DBGenGenerator {
 public:
 	//! Loads the dbgen distributions unless another generator already did: they are process-wide
-	DBGenGenerator(double sf, int children, int step);
+	//! The seed 0 generates the data of the TPC-H specification; another seed another dataset of the same scale factor
+	DBGenGenerator(double sf, int children, int step, uint64_t seed = 0);
 	~DBGenGenerator();
 
 	DBGenGenerator(const DBGenGenerator &) = delete;

@@ -26,6 +26,9 @@ using duckdb::cxx::LogicalType;
 using duckdb::cxx::varchar_t;
 using std::string;
 
+// defined in speed_seed.cpp, outside of the namespace
+void NthElement(DSS_HUGE N, DSS_HUGE *StartSeed);
+
 namespace tpch {
 
 template <class T, class S>
@@ -707,6 +710,28 @@ const TPCHTableSchema &GetTPCHTableSchema(idx_t index) {
 	return TPCH_TABLE_SCHEMAS[index];
 }
 
+//! Moves the random stream of every column by the same number of steps, derived from the seed, which gives a different
+//! dataset with the same distributions. The same move keeps the distance between the streams, so no two columns are
+//! shifted copies of each other. Seed 0 keeps the streams of the TPC-H specification. The text pool is generated from
+//! a fixed stream, so it stays the same and only the positions the columns pick from it change.
+static void ApplyDBGenSeed(DBGenContext &dbgen_ctx, uint64_t seed) {
+	if (seed == 0) {
+		return;
+	}
+	// the finalizer of splitmix64, so that nearby seeds move the streams to unrelated places
+	uint64_t z = seed;
+	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+	z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+	z ^= z >> 31;
+	// the steps are not negative as a signed integer
+	auto steps = static_cast<DSS_HUGE>(z >> 2);
+	for (int i = 0; i <= MAX_STREAM; i++) {
+		if (dbgen_ctx.Seed[i].table != NONE) {
+			NthElement(steps, &dbgen_ctx.Seed[i].value);
+		}
+	}
+}
+
 static void skip(int table, int children, DSS_HUGE step, DBGenContext &dbgen_ctx) {
 	switch (table) {
 	case CUST:
@@ -866,7 +891,7 @@ struct DBGenGenerator::State {
 	}
 };
 
-DBGenGenerator::DBGenGenerator(double flt_scale, int children, int current_step) : state(new State()) {
+DBGenGenerator::DBGenGenerator(double flt_scale, int children, int current_step, uint64_t seed) : state(new State()) {
 	// NaN compares false against every scale factor check, and reaches an out-of-range cast below
 	if (std::isnan(flt_scale)) {
 		throw duckdb::cxx::InvalidInputException("DBGen requires a valid scale factor.");
@@ -885,6 +910,7 @@ DBGenGenerator::DBGenGenerator(double flt_scale, int children, int current_step)
 	bool explicit_partial_generation = children > 1 && current_step != -1;
 
 	auto &base_context = state->base_context;
+	ApplyDBGenSeed(base_context, seed);
 	// all tables
 	table = (1 << CUST) | (1 << SUPP) | (1 << NATION) | (1 << REGION) | (1 << PART_PSUPP) | (1 << ORDER_LINE);
 	force = 0;

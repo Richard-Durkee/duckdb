@@ -15,7 +15,7 @@
 
 namespace tpcds {
 
-void InitializeDSDgen(double scale, int parallel, int child) {
+void InitializeDSDgen(double scale, int parallel, int child, int64_t seed) {
 	InitConstants::Reset();
 	ResetCountCount();
 	std::string t = std::to_string(scale);
@@ -25,6 +25,10 @@ void InitializeDSDgen(double scale, int parallel, int child) {
 		auto child_value = std::to_string(child);
 		set_int("PARALLEL", parallel_value.c_str());
 		set_int("CHILD", child_value.c_str());
+	}
+	if (seed != 0) {
+		auto seed_value = std::to_string(seed);
+		set_int("RNGSEED", seed_value.c_str());
 	}
 	init_rand();                         // no random numbers without this
 }

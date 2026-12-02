@@ -47,6 +47,9 @@ struct DSDGenOptions {
 	uint32_t children = 1;
 	//! The step to generate, 0-based; every step when not given
 	std::optional<uint32_t> step;
+	//! The seed of the random number generator (RNGSEED of the TPC-DS tools); the seed of the specification when not
+	//! given
+	std::optional<uint32_t> seed;
 
 	bool PartialGeneration() const {
 		return step.has_value();
