@@ -391,8 +391,10 @@ public:
 	                                                      TableFunction single_file_function,
 	                                                      TableFunctionMultiFileSettings settings);
 
-	//! The row groups of a scan that reads a single file, as the wrapped function describes them - the files of a
-	//! scan over several files have not been opened at this point, so their row groups are unknown
+	//! The row groups of a scan, as the wrapped function describes them for its files: those of a single file, or of
+	//! several files when the scan opened all of them at bind (maximum_files_for_stats, union_by_name). Empty when the
+	//! files have not been opened or any of them cannot report its row counts. The row groups carry no column
+	//! statistics when the columns of the files are not those of the scan
 	static vector<PartitionStatistics> GetPartitionStats(ClientContext &context, GetPartitionStatsInput &input);
 
 	//! Only present to satisfy MultiFileFunction - the wrapper builds its interface from the function info instead
@@ -451,6 +453,9 @@ private:
 	optional<pair<Identifier, LogicalType>> GetDeclaredOption(const Identifier &key) const;
 	//! Release the per-file bind data that is only needed while combining schemas
 	static void ReleaseBindData(const vector<shared_ptr<BaseUnionData>> &union_data);
+	static vector<PartitionStatistics> GetOpenedFilesPartitionStats(ClientContext &context,
+	                                                                const MultiFileBindData &bind_data,
+	                                                                const TableFunction &function);
 
 public:
 	//! The single-file table function that is wrapped

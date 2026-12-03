@@ -1,0 +1,18 @@
+# name: benchmark/micro/parquet/multi_file_min_max_stats.benchmark
+# description: min, max and count(*) over about 100 parquet files, answered from the row groups of the files opened at bind
+# group: [parquet]
+
+name Parquet Multi File Min Max Stats
+group micro
+subgroup parquet
+
+require parquet
+
+load
+COPY (SELECT i AS a, i % 1000 AS b FROM range(0, 10000000) t(i)) TO '${BENCHMARK_DIR}/multi_file_min_max' (FORMAT PARQUET, ROW_GROUP_SIZE 100000, ROW_GROUPS_PER_FILE 1, OVERWRITE_OR_IGNORE);
+
+run
+SELECT min(a), max(a), count(*) FROM read_parquet('${BENCHMARK_DIR}/multi_file_min_max/*.parquet', maximum_files_for_stats = 200);
+
+result III
+0	9999999	10000000

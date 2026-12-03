@@ -1,0 +1,282 @@
+# name: test/optimizer/eager_aggregate_execution_parquet_multi_file.test
+# description: Test eager count_star, min, and max execution on several parquet files that are opened at bind
+# group: [optimizer]
+
+statement ok
+SET profiling_renderer_settings = MAP {'operator_casing': 'upper'};
+
+require parquet
+
+statement ok
+COPY (SELECT i AS a, CASE WHEN i % 7 = 0 THEN NULL ELSE i * 2 END AS b FROM range(0, 1000) t(i)) TO '{TEST_DIR}/eager_multi_1.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 100)
+
+statement ok
+COPY (SELECT i AS a, i * 3 AS b FROM range(1000, 2000) t(i)) TO '{TEST_DIR}/eager_multi_2.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 100)
+
+statement ok
+COPY (SELECT i AS a, i AS b FROM range(-500, 0) t(i)) TO '{TEST_DIR}/eager_multi_3.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 100)
+
+# a file without rows has no row groups to report
+statement ok
+COPY (SELECT i AS a, i AS b FROM range(0) t(i)) TO '{TEST_DIR}/eager_multi_4.parquet' (FORMAT PARQUET)
+
+# the files of a scan are only read for their row groups when the scan asks for it
+query II
+EXPLAIN SELECT count(*), min(a), max(a) FROM '{TEST_DIR}/eager_multi_*.parquet'
+----
+physical_plan	<REGEX>:.*AGGREGATE.*
+
+query II
+EXPLAIN SELECT count(*), min(a), max(a) FROM read_parquet('{TEST_DIR}/eager_multi_*.parquet', maximum_files_for_stats = 10)
+----
+physical_plan	<!REGEX>:.*AGGREGATE.*
+
+query III
+SELECT count(*), min(a), max(a) FROM read_parquet('{TEST_DIR}/eager_multi_*.parquet', maximum_files_for_stats = 10)
+----
+2500	-500	1999
+
+# more files than the scan may open
+query II
+EXPLAIN SELECT count(*), min(a), max(a) FROM read_parquet('{TEST_DIR}/eager_multi_*.parquet', maximum_files_for_stats = 2)
+----
+physical_plan	<REGEX>:.*AGGREGATE.*
+
+query III
+SELECT count(*), min(a), max(a) FROM read_parquet('{TEST_DIR}/eager_multi_*.parquet', maximum_files_for_stats = 2)
+----
+2500	-500	1999
+
+# a filter that keeps or drops every row of a file is answered from the files as well
+query II
+EXPLAIN SELECT count(*), min(a), max(a) FROM read_parquet('{TEST_DIR}/eager_multi_*.parquet', maximum_files_for_stats = 10) WHERE a >= 1000
+----
+physical_plan	<!REGEX>:.*AGGREGATE.*
+
+query III
+SELECT count(*), min(a), max(a) FROM read_parquet('{TEST_DIR}/eager_multi_*.parquet', maximum_files_for_stats = 10) WHERE a >= 1000
+----
+1000	1000	1999
+
+# a column with NULLs is answered from the row groups
+query II
+EXPLAIN SELECT min(b), max(b), count(*) FROM read_parquet('{TEST_DIR}/eager_multi_*.parquet', maximum_files_for_stats = 10)
+----
+physical_plan	<!REGEX>:.*AGGREGATE.*
+
+# the answers of a column with NULLs and of a filter are those of the scan
+foreach stats 0 10
+
+query III
+SELECT min(b), max(b), count(*) FROM read_parquet('{TEST_DIR}/eager_multi_*.parquet', maximum_files_for_stats = ${stats})
+----
+-500	5997	2500
+
+query I
+SELECT count(b) FROM read_parquet('{TEST_DIR}/eager_multi_*.parquet', maximum_files_for_stats = ${stats})
+----
+2357
+
+query III
+SELECT min(a), max(a), count(*) FROM read_parquet('{TEST_DIR}/eager_multi_*.parquet', maximum_files_for_stats = ${stats}) WHERE a > 500
+----
+501	1999	1499
+
+query III
+SELECT min(a), max(a), count(*) FROM read_parquet('{TEST_DIR}/eager_multi_*.parquet', maximum_files_for_stats = ${stats}) WHERE b IS NULL
+----
+0	994	143
+
+endloop
+
+# files that have the same columns in a different order are not answered from the row groups of their positions
+statement ok
+COPY (SELECT i AS a, i * 2 AS b FROM range(0, 100) t(i)) TO '{TEST_DIR}/eager_mixed_1.parquet' (FORMAT PARQUET)
+
+statement ok
+COPY (SELECT i + 100000 AS b, i AS a FROM range(5000, 5100) t(i)) TO '{TEST_DIR}/eager_mixed_2.parquet' (FORMAT PARQUET)
+
+query II
+EXPLAIN SELECT count(*), min(a), max(a), min(b), max(b) FROM read_parquet('{TEST_DIR}/eager_mixed_*.parquet', union_by_name = true, maximum_files_for_stats = 10)
+----
+physical_plan	<REGEX>:.*AGGREGATE.*
+
+query IIIII
+SELECT count(*), min(a), max(a), min(b), max(b) FROM read_parquet('{TEST_DIR}/eager_mixed_*.parquet', union_by_name = true, maximum_files_for_stats = 10)
+----
+200	0	5099	0	105099
+
+# files that are mapped onto a schema by their field ids are not answered from the row groups of their own columns
+statement ok
+COPY (SELECT i AS a, i * 10 AS b FROM range(1, 4) t(i)) TO '{TEST_DIR}/eager_ids_1.parquet' (FORMAT PARQUET, FIELD_IDS {a: 1, b: 2})
+
+statement ok
+COPY (SELECT i AS a, i * 10 AS b FROM range(4, 7) t(i)) TO '{TEST_DIR}/eager_ids_2.parquet' (FORMAT PARQUET, FIELD_IDS {a: 1, b: 2})
+
+query II
+EXPLAIN SELECT count(*), min(a), max(a), min(b), max(b) FROM read_parquet('{TEST_DIR}/eager_ids_*.parquet', maximum_files_for_stats = 10, schema = MAP {
+	1: {name: 'a', type: 'BIGINT', default_value: NULL, children: NULL},
+	5: {name: 'b', type: 'BIGINT', default_value: NULL, children: NULL}
+})
+----
+physical_plan	<REGEX>:.*AGGREGATE.*
+
+# the column with the id 5 is not in the files
+query IIIII
+SELECT count(*), min(a), max(a), min(b), max(b) FROM read_parquet('{TEST_DIR}/eager_ids_*.parquet', maximum_files_for_stats = 10, schema = MAP {
+	1: {name: 'a', type: 'BIGINT', default_value: NULL, children: NULL},
+	5: {name: 'b', type: 'BIGINT', default_value: NULL, children: NULL}
+})
+----
+6	1	6	NULL	NULL
+
+# string columns are answered from the row groups as well
+statement ok
+COPY (SELECT * FROM (VALUES ('banana'), ('apple')) t(s)) TO '{TEST_DIR}/eager_str_1.parquet' (FORMAT PARQUET)
+
+statement ok
+COPY (SELECT * FROM (VALUES ('cherry'), (NULL)) t(s)) TO '{TEST_DIR}/eager_str_2.parquet' (FORMAT PARQUET)
+
+query II
+EXPLAIN SELECT min(s), max(s), count(*) FROM read_parquet('{TEST_DIR}/eager_str_*.parquet', maximum_files_for_stats = 10)
+----
+physical_plan	<!REGEX>:.*AGGREGATE.*
+
+query III
+SELECT min(s), max(s), count(*) FROM read_parquet('{TEST_DIR}/eager_str_*.parquet', maximum_files_for_stats = 10)
+----
+apple	cherry	4
+
+# a column that is NULL in every file
+statement ok
+COPY (SELECT i AS a, NULL::BIGINT AS c FROM range(0, 10) t(i)) TO '{TEST_DIR}/eager_null_1.parquet' (FORMAT PARQUET)
+
+statement ok
+COPY (SELECT i AS a, NULL::BIGINT AS c FROM range(10, 25) t(i)) TO '{TEST_DIR}/eager_null_2.parquet' (FORMAT PARQUET)
+
+query II
+EXPLAIN SELECT min(c), max(c), count(*) FROM read_parquet('{TEST_DIR}/eager_null_*.parquet', maximum_files_for_stats = 10)
+----
+physical_plan	<REGEX>:.*AGGREGATE.*
+
+query III
+SELECT min(c), max(c), count(*) FROM read_parquet('{TEST_DIR}/eager_null_*.parquet', maximum_files_for_stats = 10)
+----
+NULL	NULL	25
+
+query I
+SELECT count(c) FROM read_parquet('{TEST_DIR}/eager_null_*.parquet', maximum_files_for_stats = 10)
+----
+0
+
+# files with the same column in different types are not answered from the row groups of their own columns
+statement ok
+COPY (SELECT i::INTEGER AS a FROM range(1, 4) t(i)) TO '{TEST_DIR}/eager_type_1.parquet' (FORMAT PARQUET)
+
+statement ok
+COPY (SELECT i::BIGINT AS a FROM range(4, 7) t(i)) TO '{TEST_DIR}/eager_type_2.parquet' (FORMAT PARQUET)
+
+query II
+EXPLAIN SELECT min(a), max(a) FROM read_parquet('{TEST_DIR}/eager_type_*.parquet', union_by_name = true, maximum_files_for_stats = 10)
+----
+physical_plan	<REGEX>:.*AGGREGATE.*
+
+query III
+SELECT min(a), max(a), count(*) FROM read_parquet('{TEST_DIR}/eager_type_*.parquet', union_by_name = true, maximum_files_for_stats = 10)
+----
+1	6	6
+
+# the row count is answered from the files when their columns are not those of the scan, the column statistics are not used
+query II
+EXPLAIN SELECT count(*) FROM read_parquet('{TEST_DIR}/eager_mixed_*.parquet', union_by_name = true, maximum_files_for_stats = 10)
+----
+physical_plan	<!REGEX>:.*AGGREGATE.*
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/eager_mixed_*.parquet', union_by_name = true, maximum_files_for_stats = 10)
+----
+200
+
+query II
+EXPLAIN SELECT count(*) FROM read_parquet('{TEST_DIR}/eager_type_*.parquet', union_by_name = true, maximum_files_for_stats = 10)
+----
+physical_plan	<!REGEX>:.*AGGREGATE.*
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/eager_type_*.parquet', union_by_name = true, maximum_files_for_stats = 10)
+----
+6
+
+query II
+EXPLAIN SELECT count(*) FROM read_parquet('{TEST_DIR}/eager_ids_*.parquet', maximum_files_for_stats = 10, schema = MAP {
+	1: {name: 'a', type: 'BIGINT', default_value: NULL, children: NULL}
+})
+----
+physical_plan	<!REGEX>:.*AGGREGATE.*
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/eager_ids_*.parquet', maximum_files_for_stats = 10, schema = MAP {
+	1: {name: 'a', type: 'BIGINT', default_value: NULL, children: NULL}
+})
+----
+6
+
+# a generated column after the columns of the files keeps the row groups of the files
+query II
+EXPLAIN SELECT count(*), min(a), max(a) FROM read_parquet('{TEST_DIR}/eager_multi_*.parquet', filename = true, maximum_files_for_stats = 10)
+----
+physical_plan	<!REGEX>:.*AGGREGATE.*
+
+query III
+SELECT count(*), min(a), max(a) FROM read_parquet('{TEST_DIR}/eager_multi_*.parquet', filename = true, maximum_files_for_stats = 10)
+----
+2500	-500	1999
+
+# but its own statistics are not in them
+query II
+EXPLAIN SELECT count(*), min(filename) FROM read_parquet('{TEST_DIR}/eager_multi_*.parquet', filename = true, maximum_files_for_stats = 10)
+----
+physical_plan	<REGEX>:.*AGGREGATE.*
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/eager_multi_*.parquet', filename = true, union_by_name = true, maximum_files_for_stats = 10)
+----
+2500
+
+# a filter that drops files from the scan: the readers of the dropped files are dropped with them
+query II
+EXPLAIN SELECT count(*), min(a), max(a) FROM read_parquet('{TEST_DIR}/eager_multi_*.parquet', filename = true, maximum_files_for_stats = 10) WHERE filename LIKE '%eager_multi_2%'
+----
+physical_plan	<!REGEX>:.*AGGREGATE.*
+
+query III
+SELECT count(*), min(a), max(a) FROM read_parquet('{TEST_DIR}/eager_multi_*.parquet', filename = true, maximum_files_for_stats = 10) WHERE filename LIKE '%eager_multi_2%'
+----
+1000	1000	1999
+
+query II
+SELECT count(*), min(filename) LIKE '%eager_multi_1.parquet' FROM read_parquet('{TEST_DIR}/eager_multi_*.parquet', filename = true, maximum_files_for_stats = 10)
+----
+2500	true
+
+# a filter on a column of the files is not answered from row counts alone
+query II
+EXPLAIN SELECT count(*) FROM read_parquet('{TEST_DIR}/eager_mixed_*.parquet', union_by_name = true, maximum_files_for_stats = 10) WHERE a > 100
+----
+physical_plan	<REGEX>:.*AGGREGATE.*
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/eager_mixed_*.parquet', union_by_name = true, maximum_files_for_stats = 10) WHERE a > 100
+----
+100
+
+# a column that is missing from some of the files
+query II
+EXPLAIN SELECT count(*) FROM read_parquet(['{TEST_DIR}/eager_multi_1.parquet', '{TEST_DIR}/eager_null_1.parquet'], union_by_name = true, maximum_files_for_stats = 10)
+----
+physical_plan	<!REGEX>:.*AGGREGATE.*
+
+query IIII
+SELECT count(*), min(a), max(a), count(b) FROM read_parquet(['{TEST_DIR}/eager_multi_1.parquet', '{TEST_DIR}/eager_null_1.parquet'], union_by_name = true, maximum_files_for_stats = 10)
+----
+1010	0	999	857

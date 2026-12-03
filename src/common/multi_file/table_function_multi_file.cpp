@@ -904,18 +904,94 @@ static void TableFunctionMultiFileGetMetrics(TableFunctionGetMetricsInput &input
 	input.operator_metrics.total_row_groups_to_scan = scan_state.collected_total;
 }
 
+//! The row groups of the files of a scan over several files, concatenated. Empty when any file cannot report its own.
+//! Row groups of files whose columns are not those of the scan carry no column statistics, only their row counts
+vector<PartitionStatistics>
+TableFunctionMultiFileWrapper::GetOpenedFilesPartitionStats(ClientContext &context, const MultiFileBindData &bind_data,
+                                                            const TableFunction &function) {
+	vector<PartitionStatistics> result;
+	auto &readers = bind_data.union_readers;
+	if (readers.empty() || !function.get_partition_stats) {
+		return result;
+	}
+	// every file of the scan has to have been opened: the files a filter pruned have been dropped from both
+	auto count = bind_data.file_list->GetFileCount(readers.size() + 1);
+	if (count.type != FileExpansionType::ALL_FILES_EXPANDED || count.count != readers.size()) {
+		return result;
+	}
+	// The statistics of a row group name the columns of their file by position. They are those of the scan only when
+	// every file has the columns of the scan, in the same order and with the same types, and the files are not mapped
+	// onto a "schema" by field id. Otherwise the row counts are still right, but the column statistics are not used
+	bool use_row_groups =
+	    bind_data.file_options.schema.empty() && bind_data.file_options.mapping == MultiFileColumnMappingMode::BY_NAME;
+	BoundTableFunction bound_function(function);
+	idx_t row_start = 0;
+	for (auto &reader : readers) {
+		if (!reader) {
+			return vector<PartitionStatistics>();
+		}
+		auto &file = reader->Cast<TableFunctionUnionData>();
+		if (!file.bind_data || TableFunctionQueryFilter::HasFilterQuery(file.file)) {
+			return vector<PartitionStatistics>();
+		}
+		// a file the catalog says has deletes holds rows the scan does not return
+		bool has_deletes = false;
+		if (file.file.extended_info) {
+			file.file.extended_info->TryGetOption("has_deletes", has_deletes);
+		}
+		if (has_deletes || !file.cardinality.IsValid()) {
+			return vector<PartitionStatistics>();
+		}
+		if (use_row_groups) {
+			auto columns =
+			    MultiFileColumnDefinition::ColumnsFromNamesAndTypes(StringsToIdentifiers(file.names), file.types);
+			use_row_groups = bind_data.HasIdentityMapping(columns);
+		}
+		GetPartitionStatsInput file_input(bound_function, file.bind_data.get());
+		auto file_stats = function.get_partition_stats(context, file_input);
+		// a file without row groups is only an empty file when its row count says so
+		if (file_stats.empty() && file.cardinality.GetIndex() > 0) {
+			return vector<PartitionStatistics>();
+		}
+		for (auto &stats : file_stats) {
+			if (stats.count_type != CountType::COUNT_EXACT ||
+			    stats.count > static_cast<idx_t>(NumericLimits<int64_t>::Maximum()) - row_start) {
+				// a count that is only an estimate, or one that does not fit the total
+				return vector<PartitionStatistics>();
+			}
+			stats.row_start = row_start;
+			row_start += stats.count;
+			if (!use_row_groups) {
+				stats.partition_row_group.reset();
+			}
+			result.push_back(std::move(stats));
+		}
+	}
+	if (!use_row_groups) {
+		// the files before the first mismatch were added with their row groups
+		for (auto &stats : result) {
+			stats.partition_row_group.reset();
+		}
+	}
+	return result;
+}
+
 vector<PartitionStatistics> TableFunctionMultiFileWrapper::GetPartitionStats(ClientContext &context,
                                                                              GetPartitionStatsInput &input) {
 	vector<PartitionStatistics> result;
 	auto &bind_data = input.bind_data->Cast<MultiFileBindData>();
-	if (bind_data.file_list->GetExpandResult() != FileExpandResult::SINGLE_FILE ||
-	    bind_data.union_readers.size() != 1) {
+	const auto expand_result = bind_data.file_list->GetExpandResult();
+	const bool multiple_files = expand_result == FileExpandResult::MULTIPLE_FILES;
+	if (!multiple_files && (expand_result != FileExpandResult::SINGLE_FILE || bind_data.union_readers.size() != 1)) {
 		return result;
 	}
-	auto &file = bind_data.union_readers[0]->Cast<TableFunctionUnionData>();
 	DynamicCastCheck<TableFunctionMultiFileWrapper>(bind_data.interface.get());
 	auto &wrapper = static_cast<const TableFunctionMultiFileWrapper &>(*bind_data.interface);
 	auto &function = wrapper.function;
+	if (multiple_files) {
+		return GetOpenedFilesPartitionStats(context, bind_data, function);
+	}
+	auto &file = bind_data.union_readers[0]->Cast<TableFunctionUnionData>();
 	if (!function.get_partition_stats || !file.bind_data) {
 		return result;
 	}

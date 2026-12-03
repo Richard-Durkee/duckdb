@@ -247,6 +247,11 @@ static vector<PartitionStatistics> ParquetMultiFileGetPartitionStats(ClientConte
 		}
 		return result;
 	}
+	// files that were opened at bind (maximum_files_for_stats or union_by_name) report their own row groups
+	auto opened_stats = TableFunctionMultiFileWrapper::GetPartitionStats(context, input);
+	if (!opened_stats.empty()) {
+		return opened_stats;
+	}
 	// without the bind of a file we do not know the key the files are encrypted with - encrypted files are then not
 	// answered from their metadata
 	shared_ptr<ParquetEncryptionConfig> encryption_config;
