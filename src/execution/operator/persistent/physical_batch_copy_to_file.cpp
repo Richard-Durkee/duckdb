@@ -141,7 +141,7 @@ public:
 			auto &fs = FileSystem::GetFileSystem(context);
 			path = op.filename_pattern.CreateFilename(fs, op.file_path, op.file_extension, file_count);
 		}
-		output_lifecycle.RegisterFile(path);
+		output_lifecycle.RegisterFile(path, op.Rotate() ? op.file_path : string(), op.filename_pattern.HasUUID());
 		auto new_global_state = op.function.copy_to_initialize_global(context, *op.bind_data, path);
 		if (op.function.initialize_operator) {
 			op.function.initialize_operator(*new_global_state, op);

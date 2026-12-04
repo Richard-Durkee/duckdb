@@ -72,10 +72,24 @@ void CopyOutputLifecycle::Cleanup() {
 	}
 }
 
-void CopyOutputLifecycle::RegisterFile(string path) {
-	auto ownership = GetOwnership(path);
+static bool IsBelowDirectory(const string &path, const string &directory) {
+	if (directory.empty() || path.size() <= directory.size() || path.compare(0, directory.size(), directory) != 0) {
+		return false;
+	}
+	return directory.back() == '/' || path[directory.size()] == '/';
+}
+
+void CopyOutputLifecycle::RegisterFile(string path, const string &output_directory, bool unique_name) {
+	auto &fs = FileSystem::GetFileSystem(context);
+	auto known_new = fs.IsRemoteFile(path) && IsBelowDirectory(path, output_directory) &&
+	                 (unique_name || output_directory_empty);
+	auto ownership = known_new ? CopyOutputOwnership::REMOVE_ON_FAILURE : GetOwnership(path);
 	annotated_lock_guard<annotated_mutex> guard(lock);
 	files.push_back({std::move(path), ownership});
+}
+
+void CopyOutputLifecycle::SetOutputDirectoryEmpty() noexcept {
+	output_directory_empty = true;
 }
 
 void CopyOutputLifecycle::RegisterCreatedDirectory(string path) {

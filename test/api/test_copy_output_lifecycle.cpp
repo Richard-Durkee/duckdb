@@ -160,9 +160,10 @@ public:
 		return false;
 	}
 	bool ListFiles(Context &, const string &, const std::function<void(const string &, bool)> &) override {
-		return true;
+		return list_complete;
 	}
 
+	atomic<bool> list_complete {true};
 	atomic<idx_t> existence_checks {0};
 	atomic<idx_t> opened_files {0};
 	atomic<idx_t> exclusive_opens {0};
@@ -584,7 +585,7 @@ TEST_CASE("COPY to remote storage does not check whether each output file exists
 	REQUIRE(counting.exclusive_opens == 0);
 }
 
-TEST_CASE("A failed COPY to remote storage keeps its outputs", "[api][copy]") {
+TEST_CASE("A failed COPY to remote storage keeps the outputs that may have existed", "[api][copy]") {
 	DuckDB db(nullptr);
 	Connection connection(db);
 	REQUIRE_NO_FAIL(connection.Query("SET threads=1"));
@@ -597,11 +598,129 @@ TEST_CASE("A failed COPY to remote storage keeps its outputs", "[api][copy]") {
 	info->fail_finalize_after = 1;
 	RegisterLifecycleCopyFunction(db, "copy_remote_failure", info);
 	auto result = connection.Query("COPY (SELECT i AS p, 42 AS v FROM range(4) t(i)) TO "
-	                               "'s3://existence-check-test/failed' (FORMAT copy_remote_failure, PARTITION_BY (p))");
+	                               "'s3://existence-check-test/failed' (FORMAT copy_remote_failure, PARTITION_BY (p), "
+	                               "OVERWRITE_OR_IGNORE)");
 	REQUIRE_FAIL(result);
 	result.reset();
 	REQUIRE(!info->finalized_paths.empty());
-	// whether a remote output existed before is not checked, so none is removed
+	// the directory may hold files from before, and whether a remote output existed is not checked, so none is removed
+	REQUIRE(counting.removed_files == 0);
+}
+
+TEST_CASE("A failed COPY to remote storage removes the outputs it named with a UUID", "[api][copy]") {
+	DuckDB db(nullptr);
+	Connection connection(db);
+	REQUIRE_NO_FAIL(connection.Query("SET threads=1"));
+	REQUIRE_NO_FAIL(connection.Query("SET async_threads=0"));
+	auto &fs = FileSystem::GetFileSystem(*connection.context);
+	auto counting_fs = make_uniq<ExistenceCountingFileSystem>();
+	auto &counting = *counting_fs;
+	fs.RegisterSubSystem(std::move(counting_fs));
+
+	auto info = make_shared_ptr<LifecycleCopyInfo>();
+	info->fail_finalize_after = 1;
+	RegisterLifecycleCopyFunction(db, "copy_remote_uuid_failure", info);
+	auto result = connection.Query("COPY (SELECT i AS p, 42 AS v FROM range(4) t(i)) TO "
+	                               "'s3://existence-check-test/failed_uuid' (FORMAT copy_remote_uuid_failure, "
+	                               "PARTITION_BY (p), FILENAME_PATTERN 'data_{uuid}', OVERWRITE_OR_IGNORE)");
+	REQUIRE_FAIL(result);
+	result.reset();
+	REQUIRE(!info->initialized_paths.empty());
+	// a name with a fresh UUID can not have existed before, so every output is removed without checking
+	REQUIRE(counting.removed_files == info->initialized_paths.size());
+	REQUIRE(counting.existence_checks == 0);
+}
+
+TEST_CASE("A failed COPY to a remote directory that was empty removes its outputs", "[api][copy]") {
+	DuckDB db(nullptr);
+	Connection connection(db);
+	REQUIRE_NO_FAIL(connection.Query("SET threads=1"));
+	REQUIRE_NO_FAIL(connection.Query("SET async_threads=0"));
+	auto &fs = FileSystem::GetFileSystem(*connection.context);
+	auto counting_fs = make_uniq<ExistenceCountingFileSystem>();
+	auto &counting = *counting_fs;
+	fs.RegisterSubSystem(std::move(counting_fs));
+
+	auto info = make_shared_ptr<LifecycleCopyInfo>();
+	info->fail_finalize_after = 1;
+	RegisterLifecycleCopyFunction(db, "copy_remote_empty_directory_failure", info);
+	// the directory is empty, so every file in it was written by the query
+	auto result = connection.Query("COPY (SELECT i AS p, 42 AS v FROM range(4) t(i)) TO "
+	                               "'s3://existence-check-test/failed_empty' (FORMAT "
+	                               "copy_remote_empty_directory_failure, PARTITION_BY (p))");
+	REQUIRE_FAIL(result);
+	result.reset();
+	REQUIRE(!info->initialized_paths.empty());
+	REQUIRE(counting.removed_files == info->initialized_paths.size());
+	REQUIRE(counting.existence_checks == 0);
+}
+
+TEST_CASE("A failed COPY to a remote directory with an incomplete listing keeps its outputs", "[api][copy]") {
+	DuckDB db(nullptr);
+	Connection connection(db);
+	REQUIRE_NO_FAIL(connection.Query("SET threads=1"));
+	REQUIRE_NO_FAIL(connection.Query("SET async_threads=0"));
+	auto &fs = FileSystem::GetFileSystem(*connection.context);
+	auto counting_fs = make_uniq<ExistenceCountingFileSystem>();
+	auto &counting = *counting_fs;
+	counting.list_complete = false;
+	fs.RegisterSubSystem(std::move(counting_fs));
+
+	auto info = make_shared_ptr<LifecycleCopyInfo>();
+	info->fail_finalize_after = 1;
+	RegisterLifecycleCopyFunction(db, "copy_remote_incomplete_listing_failure", info);
+	// the directory may hold files that the listing did not report, so no file is known to be new
+	auto result = connection.Query("COPY (SELECT i AS p, 42 AS v FROM range(4) t(i)) TO "
+	                               "'s3://existence-check-test/failed_incomplete' (FORMAT "
+	                               "copy_remote_incomplete_listing_failure, PARTITION_BY (p))");
+	REQUIRE_FAIL(result);
+	result.reset();
+	REQUIRE(!info->initialized_paths.empty());
+	REQUIRE(counting.removed_files == 0);
+}
+
+TEST_CASE("A failed APPEND COPY to remote storage removes the outputs it named with a UUID", "[api][copy]") {
+	DuckDB db(nullptr);
+	Connection connection(db);
+	REQUIRE_NO_FAIL(connection.Query("SET threads=1"));
+	REQUIRE_NO_FAIL(connection.Query("SET async_threads=0"));
+	auto &fs = FileSystem::GetFileSystem(*connection.context);
+	auto counting_fs = make_uniq<ExistenceCountingFileSystem>();
+	auto &counting = *counting_fs;
+	fs.RegisterSubSystem(std::move(counting_fs));
+
+	auto info = make_shared_ptr<LifecycleCopyInfo>();
+	info->fail_finalize_after = 1;
+	RegisterLifecycleCopyFunction(db, "copy_remote_append_failure", info);
+	auto result = connection.Query("COPY (SELECT i AS p, 42 AS v FROM range(4) t(i)) TO "
+	                               "'s3://existence-check-test/failed_append' (FORMAT copy_remote_append_failure, "
+	                               "PARTITION_BY (p), APPEND)");
+	REQUIRE_FAIL(result);
+	result.reset();
+	REQUIRE(!info->initialized_paths.empty());
+	REQUIRE(counting.removed_files == info->initialized_paths.size());
+}
+
+TEST_CASE("A failed COPY to remote storage keeps a file that its pattern put outside the directory", "[api][copy]") {
+	DuckDB db(nullptr);
+	Connection connection(db);
+	REQUIRE_NO_FAIL(connection.Query("SET threads=1"));
+	REQUIRE_NO_FAIL(connection.Query("SET async_threads=0"));
+	auto &fs = FileSystem::GetFileSystem(*connection.context);
+	auto counting_fs = make_uniq<ExistenceCountingFileSystem>();
+	auto &counting = *counting_fs;
+	fs.RegisterSubSystem(std::move(counting_fs));
+
+	auto info = make_shared_ptr<LifecycleCopyInfo>();
+	info->fail_finalize_after = 0;
+	RegisterLifecycleCopyFunction(db, "copy_remote_outside_directory_failure", info);
+	// the directory is empty, but the file is written next to it, where the query has not checked
+	auto result = connection.Query("COPY (SELECT i AS p, 42 AS v FROM range(4) t(i)) TO "
+	                               "'s3://existence-check-test/dir' (FORMAT copy_remote_outside_directory_failure, "
+	                               "PER_THREAD_OUTPUT, FILENAME_PATTERN '../outside_{i}')");
+	REQUIRE_FAIL(result);
+	result.reset();
+	REQUIRE(!info->initialized_paths.empty());
 	REQUIRE(counting.removed_files == 0);
 }
 

@@ -1714,18 +1714,20 @@ static string EvaluatePartitionPath(ClientContext &context, const PhysicalCopyTo
 	return StringValue::Get(path);
 }
 
-void CheckDirectory(FileSystem &fs, const string &file_path, CopyOverwriteMode overwrite_mode) {
+//! Returns whether the directory held no file of an earlier run, after the files of an OVERWRITE were removed
+bool CheckDirectory(FileSystem &fs, const string &file_path, CopyOverwriteMode overwrite_mode) {
 	if (overwrite_mode == CopyOverwriteMode::COPY_OVERWRITE_OR_IGNORE ||
 	    overwrite_mode == CopyOverwriteMode::COPY_APPEND) {
 		// with overwrite or ignore we fully ignore the presence of any files instead of erasing them
-		return;
+		return false;
 	}
 	vector<string> file_list;
 	vector<string> directory_list;
 	directory_list.push_back(file_path);
+	bool listed_all = true;
 	for (idx_t dir_idx = 0; dir_idx < directory_list.size(); dir_idx++) {
 		auto directory = directory_list[dir_idx];
-		fs.ListFiles(directory, [&](const string &path, bool is_directory) {
+		listed_all &= fs.ListFiles(directory, [&](const string &path, bool is_directory) {
 			auto full_path = fs.JoinPath(directory, path);
 			if (is_directory) {
 				directory_list.emplace_back(std::move(full_path));
@@ -1735,13 +1737,13 @@ void CheckDirectory(FileSystem &fs, const string &file_path, CopyOverwriteMode o
 		});
 	}
 	if (file_list.empty()) {
-		return;
+		return listed_all;
 	}
-	if (overwrite_mode == CopyOverwriteMode::COPY_OVERWRITE) {
-		fs.RemoveFiles(file_list);
-	} else {
+	if (overwrite_mode != CopyOverwriteMode::COPY_OVERWRITE) {
 		throw IOException("Directory \"%s\" is not empty! Enable OVERWRITE option to overwrite files", file_path);
 	}
+	fs.RemoveFiles(file_list);
+	return listed_all;
 }
 
 struct PhysicalCopyToFileColumnStatsMapData {
@@ -4543,14 +4545,15 @@ void PhysicalCopyToFile::PrepareOutputDirectory(ClientContext &context, const st
 		}
 	}
 
-	if (!fs.DirectoryExists(directory)) {
-		if (fs.CreateDirectoryExtended(directory, {CreateDirectoryMode::SINGLE})) {
-			output_lifecycle.RegisterCreatedDirectory(directory);
-		} else {
-			CheckDirectory(fs, directory, overwrite_mode);
-		}
+	bool directory_empty = false;
+	if (!fs.DirectoryExists(directory) && fs.CreateDirectoryExtended(directory, {CreateDirectoryMode::SINGLE})) {
+		output_lifecycle.RegisterCreatedDirectory(directory);
+		directory_empty = true;
 	} else {
-		CheckDirectory(fs, directory, overwrite_mode);
+		directory_empty = CheckDirectory(fs, directory, overwrite_mode);
+	}
+	if (directory_empty) {
+		output_lifecycle.SetOutputDirectoryEmpty();
 	}
 }
 
@@ -4603,7 +4606,7 @@ void CopyToFileGlobalState::RegisterPendingFileStatePathLocked(PendingFileState 
 }
 
 unique_ptr<GlobalFileState> CopyToFileGlobalState::InitializeFileState(PendingFileState pending_file_state) {
-	output_lifecycle.RegisterFile(pending_file_state.output_path);
+	output_lifecycle.RegisterFile(pending_file_state.output_path, op.file_path, op.filename_pattern.HasUUID());
 	auto data = op.function.copy_to_initialize_global(context, *op.bind_data, pending_file_state.output_path);
 	if (pending_file_state.written_file_info && pending_file_state.written_file_info->file_stats) {
 		op.function.copy_to_get_written_statistics(context, *op.bind_data, *data,
