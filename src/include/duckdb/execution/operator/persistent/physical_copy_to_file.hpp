@@ -151,8 +151,12 @@ public:
 	bool partition_output;
 	bool write_partition_columns;
 	bool hive_file_pattern;
-	//! Directory (relative to file_path) of a partition's files, replacing the hive layout if set. Evaluated per
-	//! partition over a single row holding the partition values, in partition_columns order.
+	//! Whether partition_path_expression may evaluate to an absolute path on the same filesystem as file_path, which
+	//! is then used as the directory of the partition instead of a directory below file_path
+	bool partition_path_allow_absolute = false;
+	//! Directory of a partition's files, relative to file_path or absolute with partition_path_allow_absolute,
+	//! replacing the hive layout if set. Evaluated per partition over a single row holding the partition values, in
+	//! partition_columns order.
 	unique_ptr<Expression> partition_path_expression;
 	//! Statistics of the partition columns, if known
 	vector<unique_ptr<BaseStatistics>> partition_stats;

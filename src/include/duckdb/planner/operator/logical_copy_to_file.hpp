@@ -53,10 +53,13 @@ public:
 	bool write_partition_columns;
 	bool write_empty_file = true;
 	bool hive_file_pattern = true;
+	//! Whether partition_path_expression may evaluate to an absolute path on the same filesystem as file_path
+	bool partition_path_allow_absolute = false;
 	PreserveOrderType preserve_order = PreserveOrderType::AUTOMATIC;
 	vector<idx_t> partition_columns;
 	vector<BoundOrderByNode> order_columns;
-	//! Directory of a partition's files relative to file_path (see PhysicalCopyToFile)
+	//! Directory of a partition's files relative to file_path, or absolute with partition_path_allow_absolute (see
+	//! PhysicalCopyToFile)
 	unique_ptr<Expression> partition_path_expression;
 	//! Statistics of the partition columns as derived by the optimizer (not serialized)
 	vector<unique_ptr<BaseStatistics>> partition_stats;

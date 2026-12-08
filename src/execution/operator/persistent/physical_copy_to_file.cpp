@@ -119,8 +119,9 @@ struct PendingFileState {
 struct PartitionDirectory {
 	string path;
 	vector<string> directories;
-	//! The directory relative to the COPY target, with "/" separators
-	string relative_path;
+	//! The key two partitions claim the directory with, to detect partitions in the same directory: the directory
+	//! relative to the COPY target, with "/" separators, or the full path of a directory outside the target
+	string claim_key;
 };
 
 enum class CopyDirectoryState : uint8_t { PENDING, COMPLETE, FAILED };
@@ -1568,9 +1569,9 @@ public:
 	vector<LogicalType> write_types;
 	vector<column_t> raw_columns;
 
-	//! Expression describing the directories of a partition's files relative to the COPY target:
-	//! PARTITION_PATH, or the hive layout by default. useful if partitions are registered in
-	//! locations that do not follow hive partition naming structures
+	//! Expression describing the directories of a partition's files relative to the COPY target (or, with
+	//! PARTITION_PATH_ALLOW_ABSOLUTE, absolute on its file system): PARTITION_PATH, or the hive layout by default.
+	//! useful if partitions are registered in locations that do not follow hive partition naming structures
 	unique_ptr<Expression> partition_path;
 
 	//! The partition input buffering the rows of a flush generation
@@ -1609,6 +1610,8 @@ public:
 
 private:
 	PartitionDirectory BuildDirectory(string path) const;
+	static string CutAbsoluteBase(const string &target, string &partition_path);
+	static string LowerScheme(const string &path);
 
 private:
 	PartitionedCopy &partitioned_copy;
@@ -4186,7 +4189,7 @@ optional<PartitionFileRequest> PartitionFileRequestBuilder::Build() {
 	}
 	if (op.partition_path_expression) {
 		// claimed before reserving, which can take evicted file states that must not get lost when this throws
-		partitioned_copy.partition_writes.ClaimDirectory(reservation_lock, values, directory.relative_path);
+		partitioned_copy.partition_writes.ClaimDirectory(reservation_lock, values, directory.claim_key);
 	}
 
 	reservation = partitioned_copy.partition_writes.ReserveFileState(reservation_lock, values, reason);
@@ -4205,6 +4208,36 @@ vector<FileStateHandle> PartitionFileRequestBuilder::TakeFilesToFinalize() {
 	return std::move(reservation.files_to_finalize);
 }
 
+//! Checks that an absolute PARTITION_PATH is on the file system of the COPY target and cuts its base (the scheme and
+//! bucket or host, or the root) off it. Returns the base.
+string PartitionFileRequestBuilder::CutAbsoluteBase(const string &target, string &partition_path) {
+	auto parsed_target = Path::FromString(target);
+	auto parsed_path = Path::FromString(partition_path);
+	if (!StringUtil::CIEquals(parsed_target.GetScheme(), parsed_path.GetScheme())) {
+		throw InvalidInputException("PARTITION_PATH \"%s\" must be on the same file system as the COPY target \"%s\"",
+		                            partition_path, target);
+	}
+	if (!parsed_path.HasScheme()) {
+		if (partition_path.empty() || partition_path.front() != '/') {
+			throw InvalidInputException(
+			    "PARTITION_PATH \"%s\" is not a path that PARTITION_PATH_ALLOW_ABSOLUTE supports", partition_path);
+		}
+		partition_path = partition_path.substr(1);
+		return "/";
+	}
+	// the base of a remote path is its scheme and authority (the bucket or host)
+	auto base_size = parsed_path.GetScheme().size() + parsed_path.GetAuthority().size();
+	auto base = partition_path.substr(0, base_size);
+	partition_path = partition_path.substr(base_size);
+	return base;
+}
+
+//! The path with its scheme in lower case, which names the same file system in any case
+string PartitionFileRequestBuilder::LowerScheme(const string &path) {
+	auto scheme_size = Path::FromString(path).GetScheme().size();
+	return StringUtil::Lower(path.substr(0, scheme_size)) + path.substr(scheme_size);
+}
+
 PartitionDirectory PartitionFileRequestBuilder::BuildDirectory(string path) const {
 	PartitionDirectory result;
 	result.path = std::move(path);
@@ -4214,16 +4247,22 @@ PartitionDirectory PartitionFileRequestBuilder::BuildDirectory(string path) cons
 	auto &context = partitioned_copy.context;
 	auto &fs = FileSystem::GetFileSystem(context);
 	auto partition_path = EvaluatePartitionPath(context, partitioned_copy.op, *partitioned_copy.partition_path, values);
-	// This is a relative path fragment, not a file to resolve through the VFS. Resolving it
+	// This is a path fragment, not a file to resolve through the VFS. Resolving it
 	// would require the local filesystem even when the COPY target is remote.
-	auto parsed_path = Path::FromString(partition_path);
-	if (parsed_path.IsAbsolute() || FileSystem::IsRemoteFile(partition_path)) {
+	auto target = result.path;
+	auto separator = fs.PathSeparator(target);
+	const auto is_remote_target = FileSystem::IsRemoteFile(target);
+	const auto is_absolute = Path::FromString(partition_path).IsAbsolute() || FileSystem::IsRemoteFile(partition_path);
+	if (is_absolute && !partitioned_copy.op.partition_path_allow_absolute) {
 		throw InvalidInputException("PARTITION_PATH must be relative to the COPY target, but got \"%s\"",
 		                            partition_path);
 	}
-	auto separator = fs.PathSeparator(result.path);
-	if (!FileSystem::IsRemoteFile(result.path)) {
+	if (!is_remote_target) {
 		partition_path = fs.ConvertSeparators(partition_path);
+	}
+	if (is_absolute) {
+		// the path continues below its base: the scheme and bucket or host, or the root
+		result.path = CutAbsoluteBase(target, partition_path);
 	}
 	vector<string> components;
 	for (auto &component : StringUtil::Split(partition_path, separator)) {
@@ -4242,7 +4281,25 @@ PartitionDirectory PartitionFileRequestBuilder::BuildDirectory(string path) cons
 		throw InvalidInputException("PARTITION_PATH evaluated to an empty path for partition %s",
 		                            PartitionValuesToString(partitioned_copy.op, values));
 	}
-	result.relative_path = StringUtil::Join(components, "/");
+	result.claim_key = StringUtil::Join(components, "/");
+	if (is_absolute) {
+		// the path is absolute, so a relative local target is made absolute to find out whether it lies below it
+		auto target_prefix = target;
+		if (!is_remote_target && !Path::FromString(target_prefix).IsAbsolute()) {
+			target_prefix = fs.JoinPath(FileSystem::GetWorkingDirectory(), target_prefix);
+		}
+		while (!target_prefix.empty() && target_prefix.back() == separator.front()) {
+			target_prefix.pop_back();
+		}
+		target_prefix += separator;
+		// below the COPY target the directory is claimed as its relative form; paths are compared as written, so a
+		// symbolic link to the target is not detected
+		if (!StringUtil::StartsWith(LowerScheme(result.path), LowerScheme(target_prefix))) {
+			result.claim_key = result.path;
+		} else {
+			result.claim_key = StringUtil::Replace(result.path.substr(target_prefix.size()), separator, "/");
+		}
+	}
 	return result;
 }
 

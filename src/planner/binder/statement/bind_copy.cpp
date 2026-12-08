@@ -102,6 +102,7 @@ identifier_map_t<CopyOption> Binder::GetFullCopyOptionsList(const CopyFunction &
 		copy_options["write_partition_columns"] = CopyOption(LogicalType::BOOLEAN, CopyOptionMode::WRITE_ONLY);
 		copy_options["write_empty_file"] = CopyOption(LogicalType::BOOLEAN, CopyOptionMode::WRITE_ONLY);
 		copy_options["hive_file_pattern"] = CopyOption(LogicalType::BOOLEAN, CopyOptionMode::WRITE_ONLY);
+		copy_options["partition_path_allow_absolute"] = CopyOption(LogicalType::BOOLEAN, CopyOptionMode::WRITE_ONLY);
 	}
 	return copy_options;
 }
@@ -147,6 +148,7 @@ struct CopyToParsedOptions {
 	optional<bool> write_partition_columns;
 	optional<bool> write_empty_file;
 	optional<bool> hive_file_pattern;
+	optional<bool> partition_path_allow_absolute;
 	optional<PreserveOrderType> preserve_order;
 	optional<CopyFunctionReturnType> return_type;
 	optional<bool> return_column_types;
@@ -170,6 +172,10 @@ struct CopyToParsedOptions {
 
 	bool HiveFilePattern() const {
 		return hive_file_pattern.value_or(true);
+	}
+
+	bool PartitionPathAllowAbsolute() const {
+		return partition_path_allow_absolute.value_or(false);
 	}
 
 	PreserveOrderType PreserveOrder() const {
@@ -229,6 +235,7 @@ struct CopyToResolvedOptions {
 	bool write_partition_columns = false;
 	bool write_empty_file = true;
 	bool hive_file_pattern = true;
+	bool partition_path_allow_absolute = false;
 	PreserveOrderType preserve_order = PreserveOrderType::AUTOMATIC;
 	CopyFunctionReturnType return_type = CopyFunctionReturnType::CHANGED_ROWS;
 	//! Unbound, as it is bound against the partition columns
@@ -287,6 +294,7 @@ static CopyToResolvedOptions ResolveCopyToOptions(ClientContext &context, const 
 	result.write_partition_columns = options.WritePartitionColumns();
 	result.write_empty_file = options.WriteEmptyFile();
 	result.hive_file_pattern = options.HiveFilePattern();
+	result.partition_path_allow_absolute = options.PartitionPathAllowAbsolute();
 	result.preserve_order = options.PreserveOrder();
 	result.return_type = options.ReturnType();
 	result.partition_path = std::move(options.partition_path);
@@ -330,6 +338,9 @@ static void ValidateCopyToOptionCombinations(const CopyToParsedOptions &options,
 		if (!options.order_columns.empty()) {
 			throw NotImplementedException("Can't combine WRITE_EMPTY_FILE false with ORDER BY");
 		}
+	}
+	if (options.partition_path_allow_absolute.has_value() && !options.partition_path) {
+		throw BinderException("PARTITION_PATH_ALLOW_ABSOLUTE requires PARTITION_PATH");
 	}
 	if (options.partition_path) {
 		if (!options.Partitioned()) {
@@ -535,6 +546,8 @@ BoundStatement Binder::BindCopyTo(CopyStatement &stmt, const CopyFunction &funct
 			parsed_options.write_empty_file = GetBooleanArg(context, option_values);
 		} else if (option_name == "hive_file_pattern") {
 			parsed_options.hive_file_pattern = GetBooleanArg(context, option_values);
+		} else if (option_name == "partition_path_allow_absolute") {
+			parsed_options.partition_path_allow_absolute = GetBooleanArg(context, option_values);
 		} else {
 			stmt.info->options[option_name] = option_values;
 		}
@@ -635,6 +648,7 @@ BoundStatement Binder::BindCopyTo(CopyStatement &stmt, const CopyFunction &funct
 	copy->query_types = std::move(query_types);
 	copy->preserve_order = resolved_options.preserve_order;
 	copy->hive_file_pattern = resolved_options.hive_file_pattern;
+	copy->partition_path_allow_absolute = resolved_options.partition_path_allow_absolute;
 	copy->order_columns = std::move(resolved_options.order_columns);
 	copy->partition_path_expression = std::move(partition_path_expression);
 

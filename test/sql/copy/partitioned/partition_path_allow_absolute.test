@@ -1,0 +1,167 @@
+# name: test/sql/copy/partitioned/partition_path_allow_absolute.test
+# description: PARTITION_PATH_ALLOW_ABSOLUTE lets PARTITION_PATH name a directory outside the COPY target
+# group: [partitioned]
+
+require parquet
+
+require notwindows
+
+statement ok
+CREATE TABLE sales AS
+SELECT i AS id, CASE i % 2 WHEN 0 THEN 'eu' ELSE 'us' END AS region
+FROM range(10) t(i);
+
+# an absolute PARTITION_PATH is refused by default
+statement error
+COPY sales TO '{TEST_DIR}/pp_abs_default' (FORMAT parquet, PARTITION_BY (region),
+PARTITION_PATH '{WORKING_DIR}/{TEST_DIR}/pp_abs_default_other/' || region);
+----
+PARTITION_PATH must be relative to the COPY target
+
+# with the option, the files are written to the directories the paths name
+statement ok
+COPY sales TO '{TEST_DIR}/pp_abs_target' (FORMAT parquet, PARTITION_BY (region),
+PARTITION_PATH '{WORKING_DIR}/{TEST_DIR}/pp_abs_other/' || region, PARTITION_PATH_ALLOW_ABSOLUTE true);
+
+query II
+SELECT regexp_extract(replace(filename, '\', '/'), 'pp_abs_other/([^/]*)/[^/]*$', 1) AS dir, count(*)
+FROM read_parquet('{TEST_DIR}/pp_abs_other/*/*.parquet', filename = true) GROUP BY dir ORDER BY dir;
+----
+eu	5
+us	5
+
+# nothing is written below the target
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/pp_abs_target/**/*.parquet');
+----
+0
+
+# relative and absolute paths can be mixed, and the directories of an absolute path are created
+statement ok
+COPY sales TO '{TEST_DIR}/pp_abs_mixed' (FORMAT parquet, PARTITION_BY (region),
+PARTITION_PATH CASE WHEN region = 'eu' THEN 'inside' ELSE '{WORKING_DIR}/{TEST_DIR}/pp_abs_mixed_other/a/b/' || region END,
+PARTITION_PATH_ALLOW_ABSOLUTE true);
+
+query II
+SELECT count(*), count(DISTINCT region) FROM read_parquet('{TEST_DIR}/pp_abs_mixed/inside/*.parquet')
+CROSS JOIN (SELECT 'eu' AS region);
+----
+5	1
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/pp_abs_mixed_other/a/b/us/*.parquet');
+----
+5
+
+# empty and "." segments are dropped as in a relative path
+statement ok
+COPY (FROM sales WHERE region = 'eu') TO '{TEST_DIR}/pp_abs_dots' (FORMAT parquet, PARTITION_BY (region),
+PARTITION_PATH '{WORKING_DIR}/{TEST_DIR}/pp_abs_dots_other//./eu', PARTITION_PATH_ALLOW_ABSOLUTE true);
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/pp_abs_dots_other/eu/*.parquet');
+----
+5
+
+# ".." is still refused
+statement error
+COPY sales TO '{TEST_DIR}/pp_abs_dotdot' (FORMAT parquet, PARTITION_BY (region),
+PARTITION_PATH '{WORKING_DIR}/{TEST_DIR}/pp_abs_dotdot/../escaped/' || region, PARTITION_PATH_ALLOW_ABSOLUTE true);
+----
+PARTITION_PATH cannot contain ".."
+
+# an absolute path below the target is the directory of the relative path, so two partitions cannot share it
+statement error
+COPY sales TO '{WORKING_DIR}/{TEST_DIR}/pp_abs_same' (FORMAT parquet, PARTITION_BY (region),
+PARTITION_PATH CASE WHEN region = 'eu' THEN '{WORKING_DIR}/{TEST_DIR}/pp_abs_same/x' ELSE 'x' END, PARTITION_PATH_ALLOW_ABSOLUTE true);
+----
+in the same directory "x"
+
+# a path on another file system than the target is refused
+statement error
+COPY sales TO '{TEST_DIR}/pp_abs_remote' (FORMAT parquet, PARTITION_BY (region),
+PARTITION_PATH 's3://bucket/' || region, PARTITION_PATH_ALLOW_ABSOLUTE true);
+----
+must be on the same file system as the COPY target
+
+# the option needs PARTITION_PATH, also when it is false
+statement error
+COPY sales TO '{TEST_DIR}/pp_abs_alone_false' (FORMAT parquet, PARTITION_BY (region), PARTITION_PATH_ALLOW_ABSOLUTE false);
+----
+PARTITION_PATH_ALLOW_ABSOLUTE requires PARTITION_PATH
+
+statement error
+COPY sales TO '{TEST_DIR}/pp_abs_alone' (FORMAT parquet, PARTITION_BY (region), PARTITION_PATH_ALLOW_ABSOLUTE true);
+----
+PARTITION_PATH_ALLOW_ABSOLUTE requires PARTITION_PATH
+
+statement error
+COPY sales TO '{TEST_DIR}/pp_abs_off' (FORMAT parquet, PARTITION_BY (region),
+PARTITION_PATH '{WORKING_DIR}/{TEST_DIR}/pp_abs_off_other/' || region, PARTITION_PATH_ALLOW_ABSOLUTE false);
+----
+PARTITION_PATH must be relative to the COPY target
+
+# OVERWRITE clears the COPY target only: the files in the directories outside of it are kept
+statement ok
+COPY sales TO '{TEST_DIR}/pp_abs_ow' (FORMAT parquet, PARTITION_BY (region), FILENAME_PATTERN 'f_{uuid}',
+PARTITION_PATH CASE WHEN region = 'eu' THEN 'inside' ELSE '{WORKING_DIR}/{TEST_DIR}/pp_abs_ow_other/us' END,
+PARTITION_PATH_ALLOW_ABSOLUTE true);
+
+statement ok
+COPY sales TO '{TEST_DIR}/pp_abs_ow' (FORMAT parquet, PARTITION_BY (region), FILENAME_PATTERN 'f_{uuid}',
+PARTITION_PATH CASE WHEN region = 'eu' THEN 'inside' ELSE '{WORKING_DIR}/{TEST_DIR}/pp_abs_ow_other/us' END,
+PARTITION_PATH_ALLOW_ABSOLUTE true, OVERWRITE true);
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/pp_abs_ow/inside/*.parquet');
+----
+1
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/pp_abs_ow_other/us/*.parquet');
+----
+2
+
+# an absolute PARTITION_PATH below the COPY target writes into the target
+statement ok
+COPY sales TO '{WORKING_DIR}/{TEST_DIR}/pp_abs_below' (FORMAT parquet, PARTITION_BY (region),
+PARTITION_PATH '{WORKING_DIR}/{TEST_DIR}/pp_abs_below/by/' || region, PARTITION_PATH_ALLOW_ABSOLUTE true);
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/pp_abs_below/by/*/*.parquet');
+----
+10
+
+# it claims the directory like the relative form of the same path, so two partitions can not share one
+statement error
+COPY sales TO '{WORKING_DIR}/{TEST_DIR}/pp_abs_below_claim' (FORMAT parquet, PARTITION_BY (region),
+PARTITION_PATH CASE WHEN region = 'eu' THEN 'x' ELSE '{WORKING_DIR}/{TEST_DIR}/pp_abs_below_claim/x' END,
+PARTITION_PATH_ALLOW_ABSOLUTE true);
+----
+in the same directory
+
+# the same with a relative COPY target
+statement error
+COPY sales TO '{TEST_DIR}/pp_abs_rel_target' (FORMAT parquet, PARTITION_BY (region),
+PARTITION_PATH CASE WHEN region = 'eu' THEN 'x' ELSE '{WORKING_DIR}/{TEST_DIR}/pp_abs_rel_target/x' END,
+PARTITION_PATH_ALLOW_ABSOLUTE true);
+----
+in the same directory
+
+statement ok
+COPY sales TO '{TEST_DIR}/pp_abs_rel_target_ok' (FORMAT parquet, PARTITION_BY (region),
+PARTITION_PATH '{WORKING_DIR}/{TEST_DIR}/pp_abs_rel_target_ok/in/' || region, PARTITION_PATH_ALLOW_ABSOLUTE true);
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/pp_abs_rel_target_ok/in/*/*.parquet');
+----
+10
+
+# the same with the absolute path first: it is below the relative target, so the relative path of the other
+# partition names the same directory
+statement error
+COPY sales TO '{TEST_DIR}/pp_abs_rel_target_first' (FORMAT parquet, PARTITION_BY (region),
+PARTITION_PATH CASE WHEN region = 'eu' THEN '{WORKING_DIR}/{TEST_DIR}/pp_abs_rel_target_first/x' ELSE 'x' END,
+PARTITION_PATH_ALLOW_ABSOLUTE true);
+----
+in the same directory
