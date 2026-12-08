@@ -1,3 +1,4 @@
+#include "duckdb/common/pin_phase.hpp"
 #include "duckdb/common/sorting/sorted_run_merger.hpp"
 
 #include "duckdb/common/array_ptr.hpp"
@@ -449,6 +450,7 @@ bool SortedRunMergerLocalState::TaskFinished() const {
 
 SourceResultType SortedRunMergerLocalState::ExecuteTask(SortedRunMergerGlobalState &gstate,
                                                         optional_ptr<DataChunk> chunk) {
+	PinPhase pin_phase_marker(5);
 	D_ASSERT(task != SortedRunMergerTask::FINISHED);
 	switch (task) {
 	case SortedRunMergerTask::COMPUTE_BOUNDARIES:
@@ -496,6 +498,7 @@ SourceResultType SortedRunMergerLocalState::ExecuteTask(SortedRunMergerGlobalSta
 
 void SortedRunMergerLocalState::ComputePartitionBoundaries(SortedRunMergerGlobalState &gstate,
                                                            const optional_idx &p_idx) {
+	PinPhase pin_phase_marker(4);
 	D_ASSERT(p_idx.IsValid());
 	D_ASSERT(task == SortedRunMergerTask::COMPUTE_BOUNDARIES);
 
@@ -764,6 +767,25 @@ void SortedRunMergerLocalState::TemplatedMergePartition(SortedRunMergerGlobalSta
 		}
 	}
 
+	if (getenv("MERGEDBG")) {
+		idx_t total_range = 0, max_range = 0;
+		for (idx_t run_idx = 0; run_idx < gstate.num_runs; run_idx++) {
+			const auto &rb = run_boundaries[run_idx];
+			total_range += rb.end - rb.begin;
+			max_range = MaxValue<idx_t>(max_range, rb.end - rb.begin);
+		}
+		fprintf(stderr, "MERGE pinnedKB=%lld runs=%llu active=%llu rows=%llu max_run_range=%llu partition_size=%llu num_partitions=%llu external=%d\n",
+		        (long long)(g_tl_pinned / 1024), (unsigned long long)gstate.num_runs, (unsigned long long)active_runs, (unsigned long long)merged_partition_count,
+		        (unsigned long long)max_range, (unsigned long long)gstate.merger.partition_size, (unsigned long long)gstate.num_partitions,
+		        (int)std::is_same<STATE, ExternalBlockIteratorState>::value);
+	}
+	if (getenv("MERGEDBG") && merged_partition_count > 100000) {
+		fprintf(stderr, "SIZES");
+		for (auto &e : g_tl_sizes) {
+			fprintf(stderr, " %lldKBx%d", e.first / 1024, e.second);
+		}
+		fprintf(stderr, "\n");
+	}
 	if constexpr (std::is_same<STATE, ExternalBlockIteratorState>::value) {
 		gstate.DestroyPinnedData(partition_idx.GetIndex());
 	}

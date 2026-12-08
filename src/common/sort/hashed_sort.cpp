@@ -1,3 +1,4 @@
+#include "duckdb/common/pin_phase.hpp"
 #include "duckdb/common/sorting/hashed_sort.hpp"
 #include "duckdb/execution/chunk_hasher.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -548,6 +549,7 @@ static void BuildDirectColumnData(ClientContext &client, const vector<LogicalTyp
 }
 
 void HashedSort::SortColumnData(ExecutionContext &context, hash_t hash_bin, OperatorSinkFinalizeInput &finalize) const {
+	PinPhase pin_phase_marker(7);
 	auto &gstate = finalize.global_state.Cast<HashedSortGlobalSinkState>();
 
 	//	Loop over the partitions and add them to each hash group's global sort state

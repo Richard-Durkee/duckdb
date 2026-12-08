@@ -1,3 +1,4 @@
+#include "duckdb/common/pin_phase.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/common/vector/map_vector.hpp"
@@ -199,6 +200,7 @@ static void SetPayloadPointer(const Vector &key_locations, const Vector &payload
 }
 
 void SortedRun::Sink(DataChunk &key, DataChunk &payload) {
+	PinPhase pin_phase_marker(1);
 	D_ASSERT(!finalized);
 	key_data->Append(key_append_state, key);
 	if (payload_data) {
@@ -536,6 +538,7 @@ static void Reorder(ClientContext &context, unique_ptr<TupleDataCollection> &key
 }
 
 void SortedRun::Finalize(bool external) {
+	PinPhase pin_phase_marker(2);
 	D_ASSERT(!finalized);
 
 	// Finalize the append
@@ -565,6 +568,7 @@ void SortedRun::MakeExternal() {
 }
 
 void SortedRun::ReorderForExternal() {
+	PinPhase pin_phase_marker(3);
 	D_ASSERT(!external);
 	// Reorder variable-size portion of keys and/or payload data (if necessary)
 	const auto sort_key_type = key_data->GetLayout().GetSortKeyType();

@@ -55,6 +55,9 @@ public:
 		return handle;
 	}
 
+public:
+	int pin_phase = 0;
+
 private:
 	//! The block handle
 	shared_ptr<BlockHandle> handle;

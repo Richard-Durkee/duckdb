@@ -1,3 +1,4 @@
+#include "duckdb/common/pin_phase.hpp"
 #include "duckdb/common/sorting/sort.hpp"
 #include "duckdb/main/client_context.hpp"
 
@@ -196,6 +197,7 @@ public:
 		temporary_memory_state->SetRemainingSizeAndUpdateReservation(context.GetContext(), request);
 
 		// If we got less than we required, we have to go external
+		fprintf(stderr, "TIR runbytes=%llu required=%llu request=%llu reservation=%llu\n", (unsigned long long)lstate.sorted_run->SizeInBytesForSorting(), (unsigned long long)required, (unsigned long long)request, (unsigned long long)temporary_memory_state->GetReservation());
 		if (temporary_memory_state->GetReservation() < required) {
 			GoExternal(context);
 		}
@@ -269,6 +271,9 @@ idx_t Sort::GetLocalSizeInBytes(LocalSinkState &lstate_p) const {
 static bool TryFinishSink(SortGlobalSinkState &gstate, SortLocalSinkState &lstate, unique_lock<mutex> &guard) {
 	// Check if we exceed the limit (sorting the run needs a merge buffer on top of the run itself)
 	const auto sorted_run_size = lstate.sorted_run->SizeInBytesForSorting();
+	if (getenv("SORTDBG") && sorted_run_size >= lstate.maximum_run_size) {
+		fprintf(stderr, "FIN runsize=%llu max=%llu external=%d rows=%llu\n", (unsigned long long)sorted_run_size, (unsigned long long)lstate.maximum_run_size, (int)lstate.external, (unsigned long long)lstate.sorted_run->Count());
+	}
 	if (sorted_run_size < lstate.maximum_run_size) {
 		return true; // Sink is done
 	}
@@ -382,6 +387,16 @@ SinkFinalizeType Sort::Finalize(ClientContext &context, OperatorSinkFinalizeInpu
 		return SinkFinalizeType::NO_OUTPUT_POSSIBLE;
 	}
 
+	if (getenv("RUNDBG")) {
+		unsigned long long rows = 0, kb = 0, pb = 0, nruns = gstate.sorted_runs.size();
+		for (const auto &sr : gstate.sorted_runs) {
+			rows += sr->Count();
+			kb += sr->key_data->SizeInBytes();
+			pb += sr->payload_data ? sr->payload_data->SizeInBytes() : 0;
+		}
+		fprintf(stderr, "RUNS n=%llu rows=%llu key_bytes=%llu payload_bytes=%llu keyrow=%llu key_B/row=%.1f payload_B/row=%.1f\n", nruns, rows, kb, pb,
+		        (unsigned long long)gstate.sorted_runs[0]->key_data->GetLayout().GetRowWidth(), rows ? 1.0 * kb / rows : 0.0, rows ? 1.0 * pb / rows : 0.0);
+	}
 	idx_t maximum_run_count = 0;
 	for (const auto &sorted_run : gstate.sorted_runs) {
 		gstate.total_count += sorted_run->Count();
@@ -550,6 +565,7 @@ void Sort::SetExpectedSize(ClientContext &context, GlobalSinkState &gstate, idx_
 }
 
 SourceResultType Sort::MaterializeColumnData(ExecutionContext &context, OperatorSourceInput &input) const {
+	PinPhase pin_phase_marker(6);
 	auto &gstate = input.global_state.Cast<SortGlobalSourceState>();
 
 	// Derive output types
