@@ -348,33 +348,68 @@ SinkCombineResultType Sort::Combine(ExecutionContext &context, OperatorSinkCombi
 	return SinkCombineResultType::FINISHED;
 }
 
-static bool CanUseLargerPartitions(const SortGlobalSinkState &gstate, idx_t partition_size) {
-	D_ASSERT(partition_size <= 4 * DEFAULT_ROW_GROUP_SIZE);
-	if (partition_size == 0) {
-		return false;
+//! Decides whether a merge partition of a given size fits the memory budget of one thread.
+//! A merge task pins the blocks gathered from every run until the partition is output, and holds the sorted key array
+//! and its merge buffer. Half of the thread's reservation share is left for block rounding, iterator pins and output.
+class MergePartitionFit {
+public:
+	//! The smallest partition we shrink to: eight vectors, or half a vector of every run if that is more, so that every
+	//! run still contributes a useful share (with about 120 runs this reaches the default size and nothing shrinks)
+	static constexpr idx_t MINIMUM_PARTITION_SIZE = 8 * STANDARD_VECTOR_SIZE;
+	static constexpr idx_t MINIMUM_RUN_ROWS = STANDARD_VECTOR_SIZE / 2;
+
+public:
+	explicit MergePartitionFit(const SortGlobalSinkState &gstate)
+	    : budget(gstate.temporary_memory_state->GetReservation() / gstate.num_threads / 2), run_count(0),
+	      key_row_size(0), payload_row_size(0),
+	      sort_key_size(gstate.sorted_runs[0]->key_data->GetLayout().GetRowWidth()), minimum_size(0) {
+		for (const auto &run : gstate.sorted_runs) {
+			if (run->Count() == 0) {
+				continue;
+			}
+			run_count++;
+			key_row_size = MaxValue(key_row_size, run->key_data->GetMaxChunkPartRowSize());
+			if (run->payload_data) {
+				payload_row_size = MaxValue(payload_row_size, run->payload_data->GetMaxChunkPartRowSize());
+			}
+			minimum_size += MinValue<idx_t>(run->Count(), MINIMUM_RUN_ROWS);
+		}
+		minimum_size = MaxValue<idx_t>(MINIMUM_PARTITION_SIZE, AlignValue<idx_t, STANDARD_VECTOR_SIZE>(minimum_size));
 	}
 
-	// Leave half the worker's reservation share for block rounding, iterator pins and output.
-	const auto budget = gstate.temporary_memory_state->GetReservation() / gstate.num_threads / 2;
-	const auto key_size = gstate.sorted_runs[0]->key_data->GetLayout().GetRowWidth();
-	const auto buffer_keys = partition_size + SortMergeBuffer::MaximumKeyCount(partition_size);
-	if (key_size > budget / buffer_keys) {
-		return false;
+	//! The size below which we do not shrink a partition
+	idx_t MinimumSize() const {
+		return minimum_size;
 	}
-	const auto buffer_size = partition_size * key_size + SortMergeBuffer::MaximumSize(partition_size, key_size);
-	const auto row_size_limit = (budget - buffer_size) / partition_size;
 
-	for (const auto &run : gstate.sorted_runs) {
-		const auto key_row_size = run->key_data->GetMaxChunkPartRowSize();
-		if (key_row_size > row_size_limit) {
+	bool Fits(idx_t partition_size) const {
+		D_ASSERT(partition_size <= 4 * DEFAULT_ROW_GROUP_SIZE);
+		if (key_row_size > budget || payload_row_size > budget) {
+			return false; // also guards the multiplications below against overflow
+		}
+		D_ASSERT(run_count > 0);
+		const auto gathered = run_count * STANDARD_VECTOR_SIZE;
+		if (key_row_size > budget / gathered) {
 			return false;
 		}
-		if (run->payload_data && run->payload_data->GetMaxChunkPartRowSize() > row_size_limit - key_row_size) {
+		const auto overhead = gathered * key_row_size;
+		const auto buffers =
+		    partition_size * sort_key_size + SortMergeBuffer::MaximumSize(partition_size, sort_key_size);
+		const auto pinned_row_size = key_row_size + payload_row_size;
+		if (overhead + buffers > budget || pinned_row_size > (budget - overhead - buffers) / partition_size) {
 			return false;
 		}
+		return true;
 	}
-	return true;
-}
+
+private:
+	idx_t budget;
+	idx_t run_count;
+	idx_t key_row_size;
+	idx_t payload_row_size;
+	idx_t sort_key_size;
+	idx_t minimum_size;
+};
 
 SinkFinalizeType Sort::Finalize(ClientContext &context, OperatorSinkFinalizeInput &input) const {
 	auto &gstate = input.global_state.Cast<SortGlobalSinkState>();
@@ -393,11 +428,20 @@ SinkFinalizeType Sort::Finalize(ClientContext &context, OperatorSinkFinalizeInpu
 		gstate.partition_size = MinValue<idx_t>(gstate.total_count, DEFAULT_ROW_GROUP_SIZE);
 	}
 
-	// Amortize external boundary searches while keeping enough parallel work and estimated memory headroom.
-	if (gstate.external && !is_index_sort && !ClientConfig::GetConfig(context).verify_parallelism) {
+	// Skipped for sorts in memory, index sorts and verify_parallelism (which already uses vector-sized partitions)
+	if (gstate.external && gstate.total_count != 0 && !is_index_sort &&
+	    !ClientConfig::GetConfig(context).verify_parallelism) {
+		const MergePartitionFit fit(gstate);
+
+		// Best effort: if nothing fits we still shrink to the minimum, which lowers the pinned bytes and buffers
+		while (gstate.partition_size > fit.MinimumSize() && !fit.Fits(gstate.partition_size)) {
+			const auto halved = AlignValue<idx_t, STANDARD_VECTOR_SIZE>(gstate.partition_size / 2);
+			gstate.partition_size = MaxValue<idx_t>(halved, fit.MinimumSize());
+		}
+
+		// Amortize external boundary searches while keeping enough parallel work and estimated memory headroom.
 		const auto partition_size = gstate.partition_size * 4;
-		if (gstate.total_count / gstate.num_threads >= partition_size &&
-		    CanUseLargerPartitions(gstate, partition_size)) {
+		if (gstate.total_count / gstate.num_threads >= partition_size && fit.Fits(partition_size)) {
 			gstate.partition_size = partition_size;
 		}
 	}

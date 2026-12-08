@@ -1,0 +1,24 @@
+# name: test/sql/window/test_window_constant_keys_external.test
+# description: A window with constant-size sort keys sorts externally with small merge partitions under a low memory limit
+# group: [window]
+
+require vector_size 2048
+
+require 64bit
+
+require block_size 262144
+
+statement ok
+SET threads=4
+
+# The sort has to spill to the temporary directory to fit
+statement ok
+SET memory_limit='40MB'
+
+query III
+SELECT count(*), sum(rn), sum(rn * o) FROM (
+	SELECT o, row_number() OVER (ORDER BY v, o) AS rn
+	FROM (SELECT i AS o, (i * 37) % 100003 AS v FROM range(6000000) r(i))
+);
+----
+6000000	18000003000000	54006784947074490640
