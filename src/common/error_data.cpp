@@ -45,7 +45,9 @@ ErrorData::ErrorData(const string &message)
 	// JSON-formatted message.
 	auto info = StringUtil::ParseJSONMap(message);
 	for (auto &entry : info) {
-		if (entry.first == "exception_type") {
+		if (entry.first == Exception::IS_JSON_KEY) {
+			is_json = true;
+		} else if (entry.first == "exception_type") {
 			type = Exception::StringToExceptionType(entry.second);
 		} else if (entry.first == "exception_message") {
 			raw_message = SanitizeErrorMessage(entry.second);
@@ -53,7 +55,8 @@ ErrorData::ErrorData(const string &message)
 			extra_info[entry.first] = entry.second;
 		}
 	}
-	final_message = ConstructFinalMessage();
+	// an error that was converted before it was thrown keeps its JSON as the final message
+	final_message = is_json ? raw_message : ConstructFinalMessage();
 }
 
 string ErrorData::SanitizeErrorMessage(string error) {
@@ -86,6 +89,12 @@ void ErrorData::Throw(const string &prepended_message) const {
 	if (!prepended_message.empty()) {
 		string new_message = prepended_message + raw_message;
 		throw Exception(extra_info, type, new_message);
+	}
+	if (is_json) {
+		// the exception is turned back into an ErrorData later: keep it from being converted a second time
+		auto thrown_info = extra_info;
+		thrown_info[Exception::IS_JSON_KEY] = "true";
+		throw Exception(thrown_info, type, raw_message);
 	}
 	throw Exception(extra_info, type, raw_message);
 }
@@ -128,16 +137,20 @@ bool ErrorData::operator==(const ErrorData &other) const {
 	if (type != other.type) {
 		return false;
 	}
+	if (is_json != other.is_json) {
+		return false;
+	}
 	return raw_message == other.raw_message;
 }
 
 void ErrorData::ConvertErrorToJSON() {
-	if (!raw_message.empty() && raw_message[0] == '{') {
-		// empty or already JSON
+	if (is_json) {
+		// converting is idempotent: ProcessError may run several times for the same error
 		return;
 	}
 	raw_message = StringUtil::ExceptionToJSONMap(type, raw_message, extra_info);
 	final_message = raw_message;
+	is_json = true;
 }
 
 void ErrorData::FinalizeError() {

@@ -135,6 +135,9 @@ public:
 	DUCKDB_API static bool InvalidatesDatabase(ExceptionType exception_type);
 	//! Extra info key naming the attached database that has been invalidated for a fatal error, instead of the instance
 	static constexpr const char *INVALIDATED_DATABASE_KEY = "invalidated_database";
+	//! Extra info key marking an exception thrown from an error that was already converted to JSON, so that it is not
+	//! converted a second time when the exception is turned back into an ErrorData
+	static constexpr const char *IS_JSON_KEY = "error_is_json";
 
 	DUCKDB_API static string ConstructMessageRecursive(const string &msg, std::vector<ExceptionFormatValue> &values);
 

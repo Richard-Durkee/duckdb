@@ -1307,3 +1307,73 @@ TEST_CASE("An unfinished prepared insert into a temporary table closed inside a 
 }
 
 #endif
+
+TEST_CASE("Converting an error to JSON is idempotent and survives a throw", "[api][query_result]") {
+	// a message that looks like JSON is still wrapped, once
+	ErrorData error(ExceptionType::INVALID_INPUT, R"({"exception_type":"INTERNAL","exception_message":"x"})");
+	error.ConvertErrorToJSON();
+	auto converted = error.Message();
+	REQUIRE(converted == R"({"exception_type":"Invalid Input","exception_message":"{\"exception_type\":\"INTERNAL\",)"
+	                     R"(\"exception_message\":\"x\"}"})");
+	REQUIRE(error.RawMessage() == converted);
+
+	// converting again changes nothing
+	error.ConvertErrorToJSON();
+	REQUIRE(error.Message() == converted);
+
+	// the error is flagged after a copy and after it was thrown and caught again
+	auto copy = error;
+	copy.ConvertErrorToJSON();
+	REQUIRE(copy.Message() == converted);
+	try {
+		error.Throw();
+		FAIL("expected an exception");
+	} catch (std::exception &ex) {
+		ErrorData rebuilt(ex);
+		REQUIRE(rebuilt.Type() == ExceptionType::INVALID_INPUT);
+		rebuilt.ConvertErrorToJSON();
+		REQUIRE(rebuilt.Message() == converted);
+		REQUIRE(rebuilt.RawMessage() == converted);
+		REQUIRE(rebuilt == error);
+	}
+
+	// an error that was not converted is converted even though its message starts with a curly brace
+	ErrorData plain(ExceptionType::INVALID_INPUT, converted);
+	plain.ConvertErrorToJSON();
+	REQUIRE(plain.Message() != converted);
+}
+
+TEST_CASE("Errors as JSON are wrapped once on every path that processes an error", "[api][query_result]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET errors_as_json = true"));
+	// the parser error is processed when the statements are extracted and again where the exception is caught
+	auto count_wrappers = [](const string &message) {
+		idx_t count = 0;
+		for (idx_t pos = message.find("exception_type"); pos != string::npos;
+		     pos = message.find("exception_type", pos + 1)) {
+			count++;
+		}
+		return count;
+	};
+	SECTION("Extracting statements") {
+		// guards the marker that Throw() adds and the parsing of the exception consumes, not the original bug
+		try {
+			con.ExtractStatements("SELCT 42");
+			FAIL("expected an exception");
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			REQUIRE(StringUtil::StartsWith(error.RawMessage(), "{"));
+			REQUIRE(count_wrappers(error.RawMessage()) == 1);
+			con.context->ProcessError(error, "SELCT 42");
+			REQUIRE(count_wrappers(error.Message()) == 1);
+			REQUIRE(count_wrappers(error.RawMessage()) == 1);
+		}
+	}
+	SECTION("A message that starts with a curly brace") {
+		auto result = con.Query(R"(SELECT error('{"exception_type":"Permission","exception_message":"x"}'))");
+		REQUIRE(result->HasError());
+		REQUIRE(StringUtil::StartsWith(result->GetError(), R"({"exception_type":"Invalid Input")"));
+		REQUIRE(count_wrappers(result->GetError()) == 2);
+	}
+}

@@ -52,6 +52,8 @@ public:
 
 	DUCKDB_API void FinalizeError();
 	DUCKDB_API void AddErrorLocation(const string &query);
+	//! Wraps the error in a JSON object with the exception type, message and extra info. Does nothing if the error was
+	//! already converted.
 	DUCKDB_API void ConvertErrorToJSON();
 
 	DUCKDB_API void AddQueryLocation(QueryLocation query_location);
@@ -70,6 +72,11 @@ private:
 	string final_message;
 	//! Extra exception info
 	unordered_map<string, string> extra_info;
+	//! Whether ConvertErrorToJSON was applied, i.e. whether raw_message and final_message are the JSON-formatted error.
+	//! Throw() (without a prepended message) adds Exception::IS_JSON_KEY to the extra info of the thrown exception, and
+	//! ErrorData(const string &) consumes it again. This way an error that is caught and processed again is not wrapped
+	//! a second time.
+	bool is_json = false;
 
 private:
 	DUCKDB_API static string SanitizeErrorMessage(string error);

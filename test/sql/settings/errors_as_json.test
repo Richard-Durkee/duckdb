@@ -24,3 +24,76 @@ statement error
 select corr('hello'::VARCHAR, 'world'::VARCHAR)
 ----
 NO_MATCHING_FUNCTION
+
+# errors are always wrapped, also when the message starts with a curly brace
+# the cases with a message that starts with a curly brace fail without the fix, the others guard against wrapping twice
+
+# a message that looks like a JSON error is wrapped, not passed through
+statement error
+SELECT error('{"exception_type":"Permission","exception_message":"x"}')
+----
+{"exception_type":"Invalid Input","exception_message":"{\"exception_type\":\"Permission\",\"exception_message\":\"x\"}"}
+
+# any message that starts with a curly brace is wrapped
+statement error
+SELECT error('{not json')
+----
+{"exception_type":"Invalid Input","exception_message":"{not json"}
+
+statement error
+SELECT error('{}')
+----
+{"exception_type":"Invalid Input","exception_message":"{}"}
+
+# a plain message is wrapped as before
+statement error
+SELECT error('plain text')
+----
+{"exception_type":"Invalid Input","exception_message":"plain text"}
+
+# a message with a leading space is wrapped as before
+statement error
+SELECT error(' {"exception_type":"Permission"}')
+----
+{"exception_type":"Invalid Input","exception_message":" {\"exception_type\":\"Permission\"}"}
+
+# a catalog error is wrapped once
+statement error
+SELECT * FROM nonexistent_table
+----
+<REGEX>:\{"exception_type":"Catalog","exception_message":"[^{].*
+
+# a conversion error is wrapped once
+statement error
+SELECT 'abc'::INTEGER
+----
+<REGEX>:\{"exception_type":"Conversion","exception_message":"[^{].*
+
+# a parser error is processed several times on its way to the client but wrapped once
+statement error
+SELECT FROM WHERE
+----
+<REGEX>:\{"exception_type":"Parser","exception_message":"[^{].*
+
+# a prepared statement is wrapped once
+statement ok
+PREPARE forged AS SELECT error($1)
+
+statement error
+EXECUTE forged('{"exception_type":"Permission","exception_message":"x"}')
+----
+{"exception_type":"Invalid Input","exception_message":"{\"exception_type\":\"Permission\",\"exception_message\":\"x\"}"}
+
+statement error
+EXECUTE forged('plain text')
+----
+{"exception_type":"Invalid Input","exception_message":"plain text"}
+
+# the setting can be turned off again
+statement ok
+SET errors_as_json=false
+
+statement error
+SELECT error('{"exception_type":"Permission","exception_message":"x"}')
+----
+Invalid Input Error: {"exception_type":"Permission","exception_message":"x"}
