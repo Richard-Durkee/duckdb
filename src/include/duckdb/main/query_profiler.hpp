@@ -110,6 +110,9 @@ public:
 	DUCKDB_API void FinalizeMetrics();
 	//! Snapshot the query-level metrics that are kept up to date while the query runs, keyed by metric name.
 	DUCKDB_API profiler_metrics_t GetLiveMetrics() const;
+	//! The tracker for memory allocated through `op`'s buffer manager; nullptr when the query is not profiled or no
+	//! operator metric is tracked
+	DUCKDB_API shared_ptr<MemoryTracker> GetOperatorMemoryTracker(const PhysicalOperator &op);
 
 	//! Track bytes read and the time spent reading.
 	DUCKDB_API void TrackBytesRead(idx_t amount, idx_t elapsed_us);
@@ -237,8 +240,10 @@ private:
 	bool query_requires_profiling;
 	//! Uninstalls the memory tracker of the query, if it is the installed one; the caller holds the lock
 	void UninstallMemoryTracker();
-	//! Same, and forgets it
+	//! Same, and forgets the memory trackers
 	void ClearMemoryTracker();
+	//! Forgets the memory trackers of the query and of its operators, without uninstalling
+	void ForgetMemoryTrackers();
 	//! Whether the memory tracker of the query is the installed one
 	bool MemoryTrackerIsInstalled() const;
 	//! Whether the memory metrics of the query can be read from its memory tracker
@@ -250,6 +255,11 @@ private:
 	//! example the data of a CREATE TABLE AS into an in-memory table, holds the tracker through its reservation until
 	//! it is freed. The allocator is only held by allocations still made through it, which block buffers are not
 	shared_ptr<MemoryTracker> query_memory_tracker;
+	//! A child of the query's tracker that is the installed one: it holds what is allocated outside the buffer
+	//! managers of the operators, which charge the trackers below
+	shared_ptr<MemoryTracker> unattributed_memory_tracker;
+	//! The memory of each operator that allocates through its own buffer manager, children of the query's tracker
+	reference_map_t<const PhysicalOperator, shared_ptr<MemoryTracker>> operator_memory_trackers;
 
 	//! The root of the query tree
 	unique_ptr<ProfilingNode> root;

@@ -440,6 +440,8 @@ public:
 
 	ClientContext &context;
 	const PhysicalOperator &op;
+	//! While the query is profiled, the buffer manager charging the memory tracker of this operator
+	shared_ptr<BufferManager> operator_buffer_manager;
 	//! BufferManager
 	BufferManager &buffer_manager;
 	//! The join conditions

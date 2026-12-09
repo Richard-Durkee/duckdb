@@ -1,0 +1,50 @@
+# name: test/sql/pragma/profiling/test_operator_memory.test
+# description: Each hash join holds its share of the memory of the query, and little is allocated outside the joins
+# group: [profiling]
+
+require json
+
+require no_vector_verification
+
+statement ok
+SET threads = 4;
+
+# the joins stay in memory: memory that a spilling join creates for its probe side is not attributed to it
+statement ok
+SET debug_force_external = false;
+
+statement ok
+SET enable_profiling = 'json';
+
+statement ok
+SET profiling_output = '{TEST_DIR}/operator_memory.json';
+
+statement ok
+SET tracked_metrics = ['query.peak_memory', 'query.unattributed_peak_memory', 'operator.peak_memory', 'operator.type'];
+
+# every join builds the rows of its side of 2M rows of 16 bytes, whichever side that is
+statement ok
+SELECT sum(a.p + b.q + c.r)
+FROM (SELECT range AS k, range * 2 AS p FROM range(2000000)) a
+JOIN (SELECT range AS k, range * 3 AS q FROM range(2000000)) b ON a.k = b.k
+JOIN (SELECT range AS k, range * 5 AS r FROM range(2000000)) c ON a.k = c.k;
+
+statement ok
+PRAGMA disable_profiling;
+
+# both joins report a peak that covers the rows they build, and the joins explain most of what the query held
+query III
+SELECT count(*),
+       bool_and((t.value->>'peak_memory')::UBIGINT >= 32000000),
+       sum((t.value->>'peak_memory')::UBIGINT) >= 0.8 * (SELECT query.peak_memory FROM '{TEST_DIR}/operator_memory.json')
+FROM read_text('{TEST_DIR}/operator_memory.json') f, json_tree(f.content) t
+WHERE t.type = 'OBJECT' AND t.value->>'type' = 'HASH_JOIN';
+----
+2	true	true
+
+query II
+SELECT prof.query.unattributed_peak_memory <= 0.2 * prof.query.peak_memory,
+       prof.query.unattributed_peak_memory <= prof.query.peak_memory
+FROM '{TEST_DIR}/operator_memory.json' prof;
+----
+true	true

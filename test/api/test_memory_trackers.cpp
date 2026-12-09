@@ -373,3 +373,113 @@ TEST_CASE("Memory trackers: a prepared statement and a multi-statement query rep
 	// the value comes from the statement that sorts, not from the one before it
 	REQUIRE(metrics[MetricQueryPeakMemory::Name].GetValue<idx_t>() >= 8000000);
 }
+
+static const char *JOIN_QUERY = "SELECT count(*) FROM range(300000) a JOIN range(300000) b ON a.range = b.range";
+
+TEST_CASE("Memory trackers: the buffer manager of an operator charges the operator and its parents",
+          "[api][memory_trackers]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = con.context->GetContext();
+	auto &client_buffers = context.GetBufferManager();
+	auto query = MemoryTracker::Create();
+	auto unattributed = MemoryTracker::Create(query);
+	auto op = MemoryTracker::Create(query);
+	ScopedMemoryTracker scoped(client_buffers, *unattributed);
+	auto operator_buffers = CreateOperatorBufferManager(context, op);
+
+	const idx_t mib = 1024 * 1024;
+	{
+		// a block is charged to the operator and, through it, to the query: nothing stays with the client's tracker
+		auto handle = operator_buffers->Allocate(MemoryTag::EXTENSION, 256 * 1024);
+		REQUIRE(op->GetMemoryUsage() >= 256 * 1024);
+		REQUIRE(unattributed->GetMemoryUsage() == 0);
+		REQUIRE(query->GetMemoryUsage() == op->GetMemoryUsage());
+
+		// so is the allocator of the operator
+		auto before = op->GetMemoryUsage();
+		auto pointer = operator_buffers->GetBufferAllocator().AllocateData(mib);
+		REQUIRE(op->GetMemoryUsage() == before + mib);
+		REQUIRE(unattributed->GetMemoryUsage() == 0);
+		operator_buffers->GetBufferAllocator().FreeData(pointer, mib);
+		REQUIRE(op->GetMemoryUsage() == before);
+
+		// the client's own buffer manager still charges the tracker of the client
+		auto client_handle = client_buffers.Allocate(context, MemoryTag::EXTENSION, 256 * 1024);
+		REQUIRE(unattributed->GetMemoryUsage() >= 256 * 1024);
+		REQUIRE(op->GetMemoryUsage() == before);
+		REQUIRE(query->GetMemoryUsage() == op->GetMemoryUsage() + unattributed->GetMemoryUsage());
+	}
+	REQUIRE(op->GetMemoryUsage() == 0);
+	REQUIRE(unattributed->GetMemoryUsage() == 0);
+	REQUIRE(query->GetMemoryUsage() == 0);
+	// the query held the block of the operator at its peak, and the move to the operator did not count it twice
+	REQUIRE(query->GetPeakMemoryUsage() < 2 * mib);
+}
+
+TEST_CASE("Memory trackers: prepared statement re-executed many times", "[api][memory_trackers]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET enable_profiling = 'no_output'"));
+	auto prepared = con.Prepare(JOIN_QUERY);
+	REQUIRE(!prepared->HasError());
+	for (idx_t i = 0; i < 100; i++) {
+		auto result = prepared->Execute();
+		REQUIRE(CHECK_COLUMN(result, 0, {300000}));
+	}
+	// released allocators are reused, so the pool stays bounded
+	auto &buffer_manager =
+	    dynamic_cast<StandardBufferManager &>(DatabaseInstance::GetDatabase(*con.context).GetBufferManager());
+	REQUIRE(buffer_manager.GetTrackerAllocatorCount() < 10);
+}
+
+TEST_CASE("Memory trackers: results outlive the prepared statement and later queries", "[api][memory_trackers]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET enable_profiling = 'no_output'"));
+	unique_ptr<QueryResult> held;
+	{
+		auto prepared = con.Prepare("SELECT a.range FROM range(300000) a JOIN range(300000) b ON a.range = b.range "
+		                            "ORDER BY 1 LIMIT 5");
+		duckdb::vector<Value> no_values;
+		held = prepared->Execute(no_values);
+		REQUIRE_NO_FAIL(con.Query(JOIN_QUERY));
+		REQUIRE_NO_FAIL(con.Query("SELECT count(*) FROM range(1000000) GROUP BY range % 7"));
+	}
+	REQUIRE(CHECK_COLUMN(held, 0, {0, 1, 2, 3, 4}));
+}
+
+TEST_CASE("Memory trackers: streaming join abandoned mid-probe, then plan destroyed", "[api][memory_trackers]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET enable_profiling = 'no_output'"));
+	{
+		auto streaming =
+		    OpenStream(con, "SELECT a.range FROM range(1000000) a JOIN range(1000000) b ON a.range = b.range");
+		REQUIRE(streaming->Fetch());
+	}
+	REQUIRE_NO_FAIL(con.Query(JOIN_QUERY));
+}
+
+TEST_CASE("Memory trackers: connection closed while a result is still held", "[api][memory_trackers]") {
+	DuckDB db(nullptr);
+	unique_ptr<QueryResult> held;
+	{
+		Connection con(db);
+		REQUIRE_NO_FAIL(con.Query("SET enable_profiling = 'no_output'"));
+		held = con.Query("SELECT a.range FROM range(300000) a JOIN range(300000) b ON a.range = b.range "
+		                 "ORDER BY 1 LIMIT 3");
+	}
+	REQUIRE(CHECK_COLUMN(held, 0, {0, 1, 2}));
+}
+
+TEST_CASE("Memory trackers: profiling toggled between executions of one plan", "[api][memory_trackers]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto prepared = con.Prepare(JOIN_QUERY);
+	for (idx_t i = 0; i < 20; i++) {
+		REQUIRE_NO_FAIL(con.Query(i % 2 == 0 ? "SET enable_profiling = 'no_output'" : "PRAGMA disable_profiling"));
+		auto result = prepared->Execute();
+		REQUIRE(CHECK_COLUMN(result, 0, {300000}));
+	}
+}

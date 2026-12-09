@@ -133,16 +133,16 @@ void QueryProfiler::Start(const string &query) {
 }
 
 void QueryProfiler::UninstallMemoryTracker() {
-	if (!query_memory_tracker) {
+	if (!unattributed_memory_tracker) {
 		return;
 	}
 	// a tracker that was installed through the C++ API stays in place: the check and the removal are one step
-	BufferManager::GetBufferManager(context).ClearMemoryTrackerIf(query_memory_tracker.get());
+	BufferManager::GetBufferManager(context).ClearMemoryTrackerIf(unattributed_memory_tracker.get());
 }
 
 bool QueryProfiler::MemoryTrackerIsInstalled() const {
-	return query_memory_tracker &&
-	       BufferManager::GetBufferManager(context).GetMemoryTracker().get() == query_memory_tracker.get();
+	return unattributed_memory_tracker &&
+	       BufferManager::GetBufferManager(context).GetMemoryTracker().get() == unattributed_memory_tracker.get();
 }
 
 bool QueryProfiler::ReportsMemory() const {
@@ -155,9 +155,15 @@ bool QueryProfiler::ReportsMemory() const {
 	return !running || MemoryTrackerIsInstalled();
 }
 
+void QueryProfiler::ForgetMemoryTrackers() {
+	query_memory_tracker = nullptr;
+	unattributed_memory_tracker = nullptr;
+	operator_memory_trackers.clear();
+}
+
 void QueryProfiler::ClearMemoryTracker() {
 	UninstallMemoryTracker();
-	query_memory_tracker = nullptr;
+	ForgetMemoryTrackers();
 }
 
 void QueryProfiler::Reset() {
@@ -290,7 +296,7 @@ void QueryProfiler::EndQuery() {
 	}
 	if (query_memory_tracker && !MemoryTrackerIsInstalled()) {
 		// replaced during the query: its value stopped following the query, and the profile has none either
-		query_memory_tracker = nullptr;
+		ForgetMemoryTrackers();
 	} else {
 		UninstallMemoryTracker();
 	}
@@ -329,6 +335,20 @@ void QueryProfiler::EndQuery() {
 void QueryProfiler::FinalizeMetrics() {
 	lock_guard<std::mutex> guard(lock);
 	FinalizeMetricsInternal();
+}
+
+shared_ptr<MemoryTracker> QueryProfiler::GetOperatorMemoryTracker(const PhysicalOperator &op) {
+	lock_guard<std::mutex> guard(lock);
+	if (!query_memory_tracker || !metrics || !metrics->MetricIsTracked<MetricOperatorPeakMemory>()) {
+		return nullptr;
+	}
+	auto entry = operator_memory_trackers.find(op);
+	if (entry != operator_memory_trackers.end()) {
+		return entry->second;
+	}
+	auto tracker = MemoryTracker::Create(query_memory_tracker);
+	operator_memory_trackers.insert(make_pair(reference<const PhysicalOperator>(op), tracker));
+	return tracker;
 }
 
 profiler_metrics_t QueryProfiler::GetLiveMetrics() const {
@@ -879,6 +899,9 @@ profiler_metrics_t OperatorMetrics::GetMetrics(const GatheredMetrics &info) cons
 	    operator_type == PhysicalOperatorType::TABLE_SCAN) {
 		result["total_row_groups_to_scan"] = Value::UBIGINT(total_row_groups_to_scan);
 	}
+	if (info.MetricIsTracked<MetricOperatorPeakMemory>() && peak_memory > 0) {
+		result["peak_memory"] = Value::UBIGINT(peak_memory);
+	}
 	if (info.MetricIsTracked<MetricOperatorExtraInfo>()) {
 		result["extra_info"] = QueryProfiler::JSONSanitize(Value::MAP(extra_info));
 	}
@@ -1215,11 +1238,14 @@ void QueryProfiler::Initialize(const PhysicalOperator &root_op) {
 		// installed once per query, so memory allocated before a second Initialize stays on the same tracker, and only
 		// if a metric reads it. A tracker that was installed through the C++ API stays in place, and then the query
 		// reports no memory metrics
-		const bool memory_tracked =
-		    metrics->MetricIsTracked<MetricQueryMemoryUsage>() || metrics->MetricIsTracked<MetricQueryPeakMemory>();
+		const bool memory_tracked = metrics->MetricIsTracked<MetricQueryMemoryUsage>() ||
+		                            metrics->MetricIsTracked<MetricQueryPeakMemory>() ||
+		                            metrics->MetricIsTracked<MetricQueryUnattributedPeakMemory>() ||
+		                            metrics->MetricIsTracked<MetricOperatorPeakMemory>();
 		if (memory_tracked && !query_memory_tracker && !buffer_manager.GetMemoryTracker()) {
 			query_memory_tracker = MemoryTracker::Create();
-			buffer_manager.SetMemoryTracker(query_memory_tracker.get());
+			unattributed_memory_tracker = MemoryTracker::Create(query_memory_tracker);
+			buffer_manager.SetMemoryTracker(unattributed_memory_tracker.get());
 		}
 	}
 }
@@ -1292,6 +1318,14 @@ void QueryProfiler::FinalizeMetricsInternal() {
 		query_metrics.latency_timer->EndTimer();
 	}
 	query_metrics.FinalizeMetricValues(*metrics);
+	// while every operator's node still exists: collapsing secure views below destroys the nodes of their operators
+	for (auto &entry : operator_memory_trackers) {
+		auto node = tree_map.find(entry.first.get());
+		if (node != tree_map.end()) {
+			auto &node_metrics = node->second.get().GetOperatorMetrics();
+			node_metrics.peak_memory = MaxValue(node_metrics.peak_memory, entry.second->GetPeakMemoryUsage());
+		}
+	}
 	if (root) {
 		// collapse secure views first - the query-wide totals are sums over the operator tree, so leaving the
 		// operators of the view in would expose how much of the table behind it was scanned. The time of the view
@@ -1313,6 +1347,7 @@ void QueryProfiler::FinalizeMetricsInternal() {
 	if (ReportsMemory()) {
 		metrics->SetMetric<MetricQueryMemoryUsage>(query_memory_tracker->GetMemoryUsage());
 		metrics->SetMetric<MetricQueryPeakMemory>(query_memory_tracker->GetPeakMemoryUsage());
+		metrics->SetMetric<MetricQueryUnattributedPeakMemory>(unattributed_memory_tracker->GetPeakMemoryUsage());
 	}
 	query_metrics.FinalizeMetrics(*metrics);
 	metrics_finalized = true;

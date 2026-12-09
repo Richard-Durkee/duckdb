@@ -38,7 +38,11 @@ public:
 //! ContextBufferManager wraps the buffer manager to forward the services of a client.
 class ContextBufferManager : public BufferManager {
 public:
-	explicit ContextBufferManager(Context &context_p) : context(context_p) {
+	explicit ContextBufferManager(Context &context_p, shared_ptr<MemoryTracker> operator_tracker_p = nullptr)
+	    : context(context_p), operator_tracker(std::move(operator_tracker_p)) {
+		if (operator_tracker) {
+			SetMemoryTracker(operator_tracker.get());
+		}
 	}
 
 public:
@@ -104,6 +108,7 @@ public:
 		auto result = Inner().AllocateTemporaryMemory(Tracked(caller), tag, block_size, can_destroy);
 		// Track allocation based on actual allocated size from the handle
 		if (result) {
+			ChargeOperator(*result);
 			TrackMemoryAllocation(result->GetMemory().GetMemoryUsage());
 		}
 		return result;
@@ -117,6 +122,7 @@ public:
 		auto result = Inner().AllocateMemory(Tracked(caller), tag, block_manager, can_destroy);
 		// Track allocation based on actual allocated size from the handle
 		if (result) {
+			ChargeOperator(*result);
 			TrackMemoryAllocation(result->GetMemory().GetMemoryUsage());
 		}
 		return result;
@@ -125,6 +131,7 @@ public:
 		auto result = Inner().Allocate(context, tag, block_size, can_destroy);
 		// Track allocation based on actual allocated size from the handle
 		if (result.GetBlockHandle()) {
+			ChargeOperator(*result.GetBlockHandle());
 			TrackMemoryAllocation(result.GetBlockHandle()->GetMemory().GetMemoryUsage());
 		}
 		return result;
@@ -133,6 +140,7 @@ public:
 		auto result = Inner().Allocate(context, tag, block_manager, can_destroy);
 		// Track allocation based on actual allocated size from the handle
 		if (result.GetBlockHandle()) {
+			ChargeOperator(*result.GetBlockHandle());
 			TrackMemoryAllocation(result.GetBlockHandle()->GetMemory().GetMemoryUsage());
 		}
 		return result;
@@ -140,6 +148,7 @@ public:
 	BufferHandle Allocate(Context &caller, MemoryTag tag, idx_t block_size, bool can_destroy = true) override {
 		auto result = Inner().Allocate(Tracked(caller), tag, block_size, can_destroy);
 		if (result.GetBlockHandle()) {
+			ChargeOperator(*result.GetBlockHandle());
 			TrackMemoryAllocation(result.GetBlockHandle()->GetMemory().GetMemoryUsage());
 		}
 		return result;
@@ -148,6 +157,7 @@ public:
 	                      bool can_destroy = true) override {
 		auto result = Inner().Allocate(Tracked(caller), tag, block_manager, can_destroy);
 		if (result.GetBlockHandle()) {
+			ChargeOperator(*result.GetBlockHandle());
 			TrackMemoryAllocation(result.GetBlockHandle()->GetMemory().GetMemoryUsage());
 		}
 		return result;
@@ -198,6 +208,7 @@ public:
 	shared_ptr<BlockHandle> RegisterTransientMemory(Context &caller, const idx_t size,
 	                                                BlockManager &block_manager) override {
 		auto result = Inner().RegisterTransientMemory(Tracked(caller), size, block_manager);
+		ChargeOperator(*result);
 		TrackMemoryAllocation(size);
 		return result;
 	}
@@ -209,6 +220,7 @@ public:
 	}
 	shared_ptr<BlockHandle> RegisterSmallMemory(Context &caller, MemoryTag tag, const idx_t size) override {
 		auto result = Inner().RegisterSmallMemory(Tracked(caller), tag, size);
+		ChargeOperator(*result);
 		TrackMemoryAllocation(size);
 		return result;
 	}
@@ -295,6 +307,19 @@ private:
 		return caller.GetMemoryTracker() ? caller : context;
 	}
 
+	//! The buffer manager of an operator charges the tracker of the operator: memory allocated through the client's
+	//! context is first charged to the tracker of the client, a sibling of the operator's, and moves to the operator's.
+	//! A tracker of another kind, installed through the C++ API, keeps what it was charged
+	void ChargeOperator(BlockHandle &handle) const {
+		if (!operator_tracker) {
+			return;
+		}
+		auto &charge = handle.GetMemory().GetMemoryCharge();
+		if (charge.tracker && charge.tracker->GetParent() == operator_tracker->GetParent()) {
+			charge.SetTracker(operator_tracker);
+		}
+	}
+
 	void TrackMemoryAllocation(idx_t size) const {
 		auto profiler = context.TryGetQueryProfiler();
 		if (size > 0 && profiler) {
@@ -308,11 +333,17 @@ private:
 	}
 
 	Context &context;
+	//! Set for the buffer manager of an operator
+	const shared_ptr<MemoryTracker> operator_tracker;
 	atomic<MemoryTracker *> memory_tracker {nullptr};
 	mutable mutex allocator_lock;
 	shared_ptr<MemoryTracker> memory_tracker_ref;
 	atomic<BufferAllocator *> tracker_allocator {nullptr};
 };
+
+shared_ptr<BufferManager> CreateOperatorBufferManager(Context &context, shared_ptr<MemoryTracker> tracker) {
+	return make_shared_ptr<ContextBufferManager>(context, std::move(tracker));
+}
 
 Context::Context(DatabaseInstance &db_p) : db(db_p), buffer_manager(make_uniq<ContextBufferManager>(*this)) {
 }

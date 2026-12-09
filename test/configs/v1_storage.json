@@ -77,6 +77,7 @@
       "paths": [
         "test/sql/catalog/view/secure_view.test",
         "test/sql/optimizer/secure_view_explain.test",
+        "test/sql/pragma/profiling/test_operator_memory_secure_view.test",
         "test/sql/optimizer/secure_view_join_filter_pushdown.test",
         "test/sql/optimizer/secure_view_build_side.test_slow",
         "test/sql/optimizer/secure_view_join_order.test",

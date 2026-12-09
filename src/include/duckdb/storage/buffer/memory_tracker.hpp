@@ -27,6 +27,10 @@ public:
 	idx_t GetMemoryUsage() const;
 	//! Peak memory, at least the current usage; cached updates can delay it by CACHE_COUNT * CACHE_THRESHOLD bytes
 	idx_t GetPeakMemoryUsage() const;
+	//! The tracker the charges of this one roll up to, if any
+	const shared_ptr<MemoryTracker> &GetParent() const {
+		return parent;
+	}
 
 private:
 	explicit MemoryTracker(shared_ptr<MemoryTracker> parent);

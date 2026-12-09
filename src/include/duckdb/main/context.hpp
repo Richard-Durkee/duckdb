@@ -124,4 +124,9 @@ private:
 	unique_ptr<BufferManager> buffer_manager;
 };
 
+//! The buffer manager of one operator: the client's, charging everything allocated through it to `tracker`, which
+//! must be a child of the tracker installed in the client. The data structures allocating through it share its
+//! ownership
+DUCKDB_API shared_ptr<BufferManager> CreateOperatorBufferManager(Context &context, shared_ptr<MemoryTracker> tracker);
+
 } // namespace duckdb
