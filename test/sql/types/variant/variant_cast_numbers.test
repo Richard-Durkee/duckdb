@@ -1,0 +1,218 @@
+# name: test/sql/types/variant/variant_cast_numbers.test
+# description: Casting VARIANT numbers to a number type that is not the type they are stored as
+# group: [variant]
+
+statement ok
+PRAGMA enable_verification
+
+statement ok
+CREATE TABLE numbers AS SELECT * FROM (VALUES
+	(1, 5::TINYINT::VARIANT),
+	(2, 70000::INTEGER::VARIANT),
+	(3, 2.5::DECIMAL(4,1)::VARIANT),
+	(4, 1.5::DOUBLE::VARIANT),
+	(5, NULL::VARIANT),
+	(6, 'abc'::VARIANT),
+	(7, 4000000000::BIGINT::VARIANT),
+	(8, (0 - 1)::SMALLINT::VARIANT)
+) t(i, v);
+
+# values of another stored type are converted, the ones that do not fit are NULL
+query II
+SELECT i, TRY_CAST(v AS INTEGER) FROM numbers ORDER BY i;
+----
+1	5
+2	70000
+3	3
+4	2
+5	NULL
+6	NULL
+7	NULL
+8	-1
+
+query II
+SELECT i, TRY_CAST(v AS TINYINT) FROM numbers ORDER BY i;
+----
+1	5
+2	NULL
+3	3
+4	2
+5	NULL
+6	NULL
+7	NULL
+8	-1
+
+query II
+SELECT i, TRY_CAST(v AS UINTEGER) FROM numbers ORDER BY i;
+----
+1	5
+2	70000
+3	3
+4	2
+5	NULL
+6	NULL
+7	4000000000
+8	NULL
+
+query II
+SELECT i, TRY_CAST(v AS DECIMAL(8,2)) FROM numbers ORDER BY i;
+----
+1	5.00
+2	70000.00
+3	2.50
+4	1.50
+5	NULL
+6	NULL
+7	NULL
+8	-1.00
+
+query II
+SELECT i, TRY_CAST(v AS DOUBLE) FROM numbers ORDER BY i;
+----
+1	5.0
+2	70000.0
+3	2.5
+4	1.5
+5	NULL
+6	NULL
+7	4000000000.0
+8	-1.0
+
+# decimals round, as when casting the decimal itself
+query I
+SELECT v::BIGINT FROM numbers WHERE i IN (1, 2, 3, 4, 7, 8) ORDER BY i;
+----
+5
+70000
+3
+2
+4000000000
+-1
+
+# a value that does not fit reports its stored type and value
+statement error
+SELECT v::TINYINT FROM numbers WHERE i = 2;
+----
+Conversion Error: Can't convert VARIANT(INT32) value '70000' to 'TINYINT'
+
+statement error
+SELECT v::UINTEGER FROM numbers WHERE i IN (1, 8);
+----
+Can't convert VARIANT(INT16) value '-1' to 'UINTEGER'
+
+# a value that is not a number still reports its own error
+statement error
+SELECT v::INTEGER FROM numbers WHERE i IN (1, 6);
+----
+Can't convert VARIANT(VARCHAR) value 'abc' to 'INTEGER'
+
+# many rows, of four stored types
+query IIII
+SELECT count(*), sum(v::BIGINT), sum(v::DECIMAL(18,3)), sum(v::DOUBLE)
+FROM (
+	SELECT CASE i % 4
+		WHEN 0 THEN (i % 100)::TINYINT::VARIANT
+		WHEN 1 THEN i::INTEGER::VARIANT
+		WHEN 2 THEN (i / 4)::DECIMAL(9,2)::VARIANT
+		ELSE (i * 2)::BIGINT::VARIANT
+	END v
+	FROM range(5000) t(i)
+);
+----
+5000	10218125	10217500.000	10217500.0
+
+query II
+SELECT count(*), count(TRY_CAST(v AS TINYINT))
+FROM (
+	SELECT CASE i % 3
+		WHEN 0 THEN (i % 100)::INTEGER::VARIANT
+		WHEN 1 THEN (i * 1000)::BIGINT::VARIANT
+		ELSE NULL::VARIANT
+	END v
+	FROM range(5000) t(i)
+);
+----
+5000	1667
+
+# numbers of several types in one vector, with NULLs, booleans and strings between them
+query II
+SELECT i, TRY_CAST(v AS BIGINT)
+FROM (
+	SELECT i, CASE i % 6
+		WHEN 0 THEN i::INTEGER::VARIANT
+		WHEN 1 THEN NULL::VARIANT
+		WHEN 2 THEN 'x'::VARIANT
+		WHEN 3 THEN (i / 2.0)::DECIMAL(9,1)::VARIANT
+		WHEN 4 THEN true::VARIANT
+		ELSE i::HUGEINT::VARIANT
+	END v
+	FROM range(12) t(i)
+) ORDER BY i;
+----
+0	0
+1	NULL
+2	NULL
+3	2
+4	1
+5	5
+6	6
+7	NULL
+8	NULL
+9	5
+10	1
+11	11
+
+# one value that does not fit among many that do
+statement error
+SELECT count(*) FROM (SELECT i::BIGINT::VARIANT v FROM range(3000) t(i) UNION ALL SELECT 5000000000::BIGINT::VARIANT) WHERE v::INTEGER > 0;
+----
+Can't convert VARIANT(INT64) value '5000000000' to 'INTEGER'
+
+statement error
+SELECT v::INTEGER FROM (VALUES (1::BIGINT::VARIANT), (2::BIGINT::VARIANT), (3000000000::BIGINT::VARIANT), (4::BIGINT::VARIANT)) t(v);
+----
+Can't convert VARIANT(INT64) value '3000000000' to 'INTEGER'
+
+statement error
+SELECT v::DECIMAL(5,2) FROM (VALUES (9999.999::DECIMAL(7,3)::VARIANT)) t(v);
+----
+Can't convert VARIANT(DECIMAL) value '9999.999' to 'DECIMAL(5,2)'
+
+# wide and special numbers
+query IIIIII
+SELECT TRY_CAST(5::HUGEINT::VARIANT AS BIGINT), TRY_CAST(5::UHUGEINT::VARIANT AS INTEGER), TRY_CAST(2.5::FLOAT::VARIANT AS INTEGER),
+	TRY_CAST('nan'::DOUBLE::VARIANT AS INTEGER), TRY_CAST('inf'::FLOAT::VARIANT AS BIGINT), TRY_CAST('nan'::FLOAT::VARIANT AS DOUBLE);
+----
+5	5	2	NULL	NULL	nan
+
+# numbers inside lists and structs
+query I
+SELECT v::INTEGER[] FROM (VALUES ([1, 2, 3]::BIGINT[]::VARIANT), ([4]::DECIMAL(4,1)[]::VARIANT)) t(v);
+----
+[1, 2, 3]
+[4]
+
+query II
+SELECT s.a::BIGINT, s.b::DOUBLE FROM (SELECT {'a': 7::INTEGER, 'b': 3::INTEGER}::VARIANT s);
+----
+7	3.0
+
+# a list with more elements than a vector holds
+query I
+SELECT list_sum(v::INTEGER[]) FROM (SELECT list(i::BIGINT)::VARIANT FROM range(5000) t(i)) t(v);
+----
+12497500
+
+# a decimal wider than 38 digits is not converted a vector at a time
+query II
+SELECT i, v::DECIMAL(50,2) FROM (SELECT i, (i * 100000000000000000000)::HUGEINT::VARIANT v FROM range(3) t(i)) ORDER BY i;
+----
+0	0.00
+1	100000000000000000000.00
+2	200000000000000000000.00
+
+query I
+SELECT v::DECIMAL(60,3) FROM (VALUES (123456789012345678::BIGINT::VARIANT), (1.5::DECIMAL(4,1)::VARIANT)) t(v);
+----
+123456789012345678.000
+1.500

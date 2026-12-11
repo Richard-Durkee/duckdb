@@ -1,0 +1,15 @@
+# name: benchmark/micro/variant/variant_cast_number_types.benchmark
+# description: Cast VARIANT numbers to a number type that is not the type they are stored as
+# group: [variant]
+
+name VariantCastNumberTypes
+group variant
+
+load
+CREATE TABLE variants AS SELECT i::BIGINT::VARIANT AS v FROM range(10000000) t(i);
+
+run
+SELECT sum(v::INTEGER) FROM variants;
+
+result I
+49999995000000

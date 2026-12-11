@@ -48,6 +48,14 @@ public:
 		return value.DefaultTryCastAs(target_type, error_message);
 	}
 
+	//! Casts a vector with the cast function that TryCastAs would pick for a single value of its type
+	bool TryCastVector(Vector &input, Vector &output, idx_t count, string &error_message) {
+		if (client) {
+			return VectorOperations::TryCast(*client, input, output, count, &error_message);
+		}
+		return VectorOperations::DefaultTryCast(input, output, count, &error_message);
+	}
+
 public:
 	//! The input Variant column
 	UnifiedVariantVectorData variant;
@@ -219,12 +227,133 @@ static bool CastVariantValue(FromVariantConversionData &conversion_data, Vector 
 	return success;
 }
 
+namespace {
+
+//! A value that is not stored as the target type, so it needs a cast
+struct VariantPendingCast {
+	idx_t row_index;
+	uint32_t values_index;
+	idx_t result_index;
+	//! Whether a vector cast has already written the value
+	bool converted = false;
+};
+
+//! Sets 'type' to the type a value is stored as, if that is a fixed-width number, and returns whether it is
+bool TryGetStoredNumberType(const UnifiedVariantVectorData &variant, idx_t row_index, uint32_t values_index,
+                            LogicalType &type) {
+	auto variant_type = variant.GetTypeId(row_index, values_index);
+	if (variant_type == VariantLogicalType::DECIMAL) {
+		auto &blob = variant.GetData(row_index);
+		auto data = const_data_ptr_cast(blob.GetData());
+		auto byte_offset = variant.GetByteOffset(row_index, values_index);
+		VariantUtils::Available(blob.GetSize(), byte_offset, 1);
+		auto ptr = data + byte_offset;
+		auto width = VarintDecode<idx_t>(ptr);
+		auto scale = VarintDecode<idx_t>(ptr);
+		if (width == 0 || width > Decimal::MAX_WIDTH_INT128 || scale > width) {
+			//! Wider decimals are stored as BIGNUM blobs, which the Value conversion handles
+			return false;
+		}
+		type = LogicalType::DECIMAL(NumericCast<uint8_t>(width), NumericCast<uint8_t>(scale));
+		return true;
+	}
+	auto type_id = VariantTypeToLogicalTypeId(variant_type);
+	if (!LogicalType::IsNumeric(type_id)) {
+		return false;
+	}
+	type = LogicalType(type_id);
+	return true;
+}
+
+} // namespace
+
+//! Casts the stored numbers that are not stored as the target type, one vector per stored type, with the cast
+//! function that the single value cast would use. Rows it did not convert stay unmarked: the Value conversion
+//! handles them, and reports their errors.
+static void CastPendingNumbers(FromVariantConversionData &conversion_data, Vector &result,
+                               vector<VariantPendingCast> &pending) {
+	auto &variant = conversion_data.variant;
+	auto &target_type = result.GetType();
+	//! Decimals wider than 38 digits are strings, whose heap the Value conversion owns
+	if (!target_type.IsNumeric() || target_type.InternalType() == PhysicalType::VARCHAR) {
+		return;
+	}
+
+	//! Group the rows by the type of their stored number
+	vector<LogicalType> group_types;
+	vector<vector<idx_t>> groups;
+	for (idx_t i = 0; i < pending.size(); i++) {
+		LogicalType stored_type;
+		if (!TryGetStoredNumberType(variant, pending[i].row_index, pending[i].values_index, stored_type)) {
+			continue;
+		}
+		idx_t group_index = 0;
+		while (group_index < group_types.size() && group_types[group_index] != stored_type) {
+			group_index++;
+		}
+		if (group_index == group_types.size()) {
+			group_types.push_back(stored_type);
+			groups.emplace_back();
+		}
+		groups[group_index].push_back(i);
+	}
+
+	auto &result_validity = FlatVector::ValidityMutable(result);
+	auto result_data = FlatVector::GetDataMutable(result);
+	const auto target_size = GetTypeIdSize(target_type.InternalType());
+	for (idx_t group_index = 0; group_index < groups.size(); group_index++) {
+		auto &stored_type = group_types[group_index];
+		auto &members = groups[group_index];
+		const auto group_count = members.size();
+		const auto stored_size = GetTypeIdSize(stored_type.InternalType());
+
+		//! Copy the stored numbers into a vector of their type
+		Vector stored_vector(stored_type, group_count);
+		auto stored_data = FlatVector::GetDataMutable(stored_vector);
+		for (idx_t i = 0; i < group_count; i++) {
+			auto &entry = pending[members[i]];
+			auto &blob = variant.GetData(entry.row_index);
+			auto data = const_data_ptr_cast(blob.GetData());
+			auto byte_offset = variant.GetByteOffset(entry.row_index, entry.values_index);
+			auto ptr = data + byte_offset;
+			if (stored_type.id() == LogicalTypeId::DECIMAL) {
+				//! The width and the scale come first, TryGetStoredNumberType checked them
+				VarintDecode<idx_t>(ptr);
+				VarintDecode<idx_t>(ptr);
+			}
+			VariantUtils::Available(blob.GetSize(), NumericCast<uint32_t>(ptr - data), stored_size);
+			memcpy(stored_data + i * stored_size, ptr, stored_size);
+		}
+
+		Vector cast_vector(target_type, group_count);
+		string error;
+		if (!conversion_data.TryCastVector(stored_vector, cast_vector, group_count, error)) {
+			//! At least one value does not fit: the Value conversion decides which, row by row
+			continue;
+		}
+		cast_vector.Flatten();
+		auto &cast_validity = FlatVector::Validity(cast_vector);
+		auto cast_data = FlatVector::GetData(cast_vector);
+		for (idx_t i = 0; i < group_count; i++) {
+			auto &entry = pending[members[i]];
+			auto result_index = entry.result_index;
+			entry.converted = true;
+			if (!cast_validity.RowIsValid(i)) {
+				result_validity.SetInvalid(result_index);
+				continue;
+			}
+			memcpy(result_data + result_index * target_size, cast_data + i * target_size, target_size);
+		}
+	}
+}
+
 template <class CONVERT>
 static bool CastVariantRows(FromVariantConversionData &conversion_data, Vector &result, const SelectionVector &sel,
                             idx_t offset, idx_t count, optional_idx row, CONVERT &&convert) {
 	auto &variant = conversion_data.variant;
 	auto &result_validity = FlatVector::ValidityMutable(result);
 	bool all_valid = true;
+	vector<VariantPendingCast> pending;
 	for (idx_t i = 0; i < count; i++) {
 		auto row_index = row.IsValid() ? row.GetIndex() : i;
 		auto result_index = offset + i;
@@ -235,8 +364,18 @@ static bool CastVariantRows(FromVariantConversionData &conversion_data, Vector &
 		if (!result_validity.RowIsValid(result_index)) {
 			continue;
 		}
-		if (!convert(row_index, sel[i], result_index) &&
-		    !CastVariantValue(conversion_data, result, result_index, row_index, sel[i])) {
+		if (!convert(row_index, sel[i], result_index)) {
+			pending.push_back({row_index, sel[i], result_index});
+		}
+	}
+	if (pending.empty()) {
+		return all_valid;
+	}
+	//! Numbers of another type than the target are cast a vector at a time, everything else one Value at a time
+	CastPendingNumbers(conversion_data, result, pending);
+	for (auto &entry : pending) {
+		if (!entry.converted &&
+		    !CastVariantValue(conversion_data, result, entry.result_index, entry.row_index, entry.values_index)) {
 			all_valid = false;
 		}
 	}
