@@ -213,7 +213,11 @@ void TupleDataAllocator::Build(TupleDataSegment &segment, TupleDataPinState &pin
 	D_ASSERT(this == segment.allocator.get());
 	auto &chunks = segment.chunks;
 	if (!chunks.empty()) {
-		ReleaseOrStoreHandles(pin_state, segment, *chunks.back(), true);
+		if (pin_state.properties == TupleDataPinProperties::UNPIN_AFTER_DONE) {
+			ReleaseAllButLastRowAndHeapBlock(pin_state, segment);
+		} else {
+			ReleaseOrStoreHandles(pin_state, segment, *chunks.back(), true);
+		}
 	}
 
 	if (!BuildFastPath(segment, pin_state, chunk_state, append_offset, append_count)) {
@@ -786,6 +790,27 @@ void TupleDataAllocator::ReleaseOrStoreHandles(TupleDataPinState &pin_state, Tup
 	if (!layout.AllConstant() && release_heap) {
 		ReleaseOrStoreHandlesInternal(segment, segment.pinned_heap_handles, pin_state.heap_handles,
 		                              chunk.heap_block_ids, heap_blocks, pin_state.properties);
+	}
+}
+
+void TupleDataAllocator::ReleaseAllButLastRowAndHeapBlock(TupleDataPinState &pin_state, TupleDataSegment &segment) {
+	D_ASSERT(this == segment.allocator.get());
+	D_ASSERT(pin_state.properties == TupleDataPinProperties::UNPIN_AFTER_DONE);
+	// Only the last row block and the last heap block can receive more data, so every other block can be unpinned.
+	// The unpinned blocks are pinned again on demand by later parts or scans.
+	ContinuousIdSet keep_row_blocks;
+	if (!row_blocks.empty()) {
+		keep_row_blocks.Insert(NumericCast<uint32_t>(row_blocks.size() - 1));
+	}
+	ReleaseOrStoreHandlesInternal(segment, segment.pinned_row_handles, pin_state.row_handles, keep_row_blocks,
+	                              row_blocks, pin_state.properties);
+	if (!layout.AllConstant()) {
+		ContinuousIdSet keep_heap_blocks;
+		if (!heap_blocks.empty()) {
+			keep_heap_blocks.Insert(NumericCast<uint32_t>(heap_blocks.size() - 1));
+		}
+		ReleaseOrStoreHandlesInternal(segment, segment.pinned_heap_handles, pin_state.heap_handles, keep_heap_blocks,
+		                              heap_blocks, pin_state.properties);
 	}
 }
 

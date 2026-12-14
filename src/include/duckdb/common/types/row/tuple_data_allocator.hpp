@@ -116,6 +116,9 @@ public:
 	void DestroyHeapBlocks(idx_t heap_block_begin, idx_t heap_block_end);
 
 private:
+	//! Unpins all handles in the pin state except the ones of the last row block and the last heap block
+	//! (only for TupleDataPinProperties::UNPIN_AFTER_DONE)
+	void ReleaseAllButLastRowAndHeapBlock(TupleDataPinState &pin_state, TupleDataSegment &segment);
 	//! Builds out a single part (grabs the lock)
 	unsafe_arena_ptr<TupleDataChunkPart> BuildChunkPart(TupleDataSegment &segment, TupleDataPinState &pin_state,
 	                                                    TupleDataChunkState &chunk_state, const idx_t append_offset,

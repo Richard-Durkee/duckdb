@@ -358,4 +358,101 @@ TEST_CASE("Out-of-memory pin during append does not leave counted rows", "[tuple
 	REQUIRE(collection.ChunkCount() == 1);
 }
 
+TEST_CASE("Partitioned append unpins blocks that cannot receive more rows", "[tuple_data_allocation]") {
+	// With a small vector size each string below would be too large relative to a block, so the test is skipped
+	if (STANDARD_VECTOR_SIZE < 64) {
+		return;
+	}
+	DuckDB db(nullptr);
+	Connection con(db);
+	// Unpinned blocks can be evicted to the temp directory, so the fillers below can reach the limit
+	REQUIRE_NO_FAIL(con.Query("SET temp_directory='" + TestCreatePath("tuple_data_allocation_unpin") + "'"));
+	const idx_t memory_limit = 64ULL * 1024 * 1024;
+	REQUIRE_NO_FAIL(con.Query("SET memory_limit='64MB'"));
+	auto &buffer_manager = BufferManager::GetBufferManager(*con.context);
+	const idx_t value_count = 16;
+	const idx_t append_count = 15;
+	const idx_t total_rows = append_count * STANDARD_VECTOR_SIZE;
+	// Each partition gets fewer rows than fit in a chunk, but the wide strings (about 24MB in total) span many blocks
+	const idx_t string_size = 24ULL * 1024 * 1024 / total_rows;
+	const string prefix(string_size, 'k');
+	// Nested strings are longer than twelve bytes, so they are stored on the heap and not inlined
+	const string nested_prefix = "nested_heap_string_";
+	child_list_t<LogicalType> struct_children;
+	struct_children.emplace_back("a", LogicalType::BIGINT);
+	struct_children.emplace_back("b", LogicalType::VARCHAR);
+	vector<LogicalType> types {LogicalType::BIGINT, LogicalType::VARCHAR, LogicalType::BIGINT,
+	                           LogicalType::LIST(LogicalType::VARCHAR), LogicalType::STRUCT(struct_children)};
+	auto layout = make_shared_ptr<TupleDataLayout>();
+	layout->Initialize(types, TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+	IntegerPartitionedTupleData data(buffer_manager, layout, MemoryTag::ORDER_BY, 0, Value::BIGINT(0), value_count,
+	                                 *con.context);
+	// One partition per key value, plus the NULL partition and the overflow partition
+	const idx_t partition_count = data.GetPartitions().size();
+	REQUIRE(partition_count == value_count + 2);
+	PartitionedTupleDataAppendState append_state;
+	data.InitializeAppendState(append_state, TupleDataPinProperties::UNPIN_AFTER_DONE);
+
+	auto expected_list = [&](idx_t id) {
+		return Value::LIST(LogicalType::VARCHAR,
+		                   {Value(nested_prefix + "l" + to_string(id)), Value(nested_prefix + "m" + to_string(id))});
+	};
+	auto expected_struct = [&](idx_t id) {
+		return Value::STRUCT(
+		    {{"a", Value::BIGINT(NumericCast<int64_t>(id))}, {"b", Value(nested_prefix + "s" + to_string(id))}});
+	};
+	DataChunk chunk;
+	chunk.Initialize(Allocator::DefaultAllocator(), types);
+	for (idx_t append = 0; append < append_count; append++) {
+		for (idx_t i = 0; i < STANDARD_VECTOR_SIZE; i++) {
+			const auto id = append * STANDARD_VECTOR_SIZE + i;
+			chunk.SetValue(0, i, Value::BIGINT(NumericCast<int64_t>(id % value_count)));
+			chunk.SetValue(1, i, Value(prefix + to_string(id)));
+			chunk.SetValue(2, i, Value::BIGINT(NumericCast<int64_t>(id)));
+			chunk.SetValue(3, i, expected_list(id));
+			chunk.SetValue(4, i, expected_struct(id));
+		}
+		chunk.SetCardinality(STANDARD_VECTOR_SIZE);
+		data.Append(append_state, chunk);
+	}
+
+	// Unpinned blocks stay in memory until evicted, so measure what is pinned by allocating all remaining memory
+	const auto block_size = buffer_manager.GetBlockSize();
+	vector<BufferHandle> fillers;
+	try {
+		while (true) {
+			fillers.push_back(buffer_manager.Allocate(MemoryTag::EXTENSION, block_size));
+		}
+	} catch (OutOfMemoryException &) {
+	}
+	// Per partition (including the NULL and overflow partitions), the last row block, the last heap block and a little
+	// slack may stay pinned
+	REQUIRE(fillers.size() * block_size + partition_count * 4 * block_size >= memory_limit);
+	fillers.clear();
+
+	data.FlushAppendState(append_state);
+	data.Unpin();
+	REQUIRE(data.Count() == total_rows);
+
+	// Rows, including nested heap data, are intact after their blocks were unpinned and pinned again
+	idx_t total = 0;
+	for (idx_t partition_idx = 0; partition_idx < partition_count; partition_idx++) {
+		auto &partition = *data.GetPartitions()[partition_idx];
+		TupleDataScanState scan_state;
+		partition.InitializeScan(scan_state);
+		while (partition.Scan(scan_state, chunk)) {
+			for (idx_t i = 0; i < chunk.size(); i++) {
+				const auto id = NumericCast<idx_t>(chunk.GetValue(2, i).GetValue<int64_t>());
+				REQUIRE(id % value_count == partition_idx);
+				REQUIRE(chunk.GetValue(0, i) == Value::BIGINT(NumericCast<int64_t>(partition_idx)));
+				REQUIRE(chunk.GetValue(1, i) == Value(prefix + to_string(id)));
+				REQUIRE(chunk.GetValue(3, i) == expected_list(id));
+				REQUIRE(chunk.GetValue(4, i) == expected_struct(id));
+			}
+			total += chunk.size();
+		}
+	}
+	REQUIRE(total == total_rows);
+}
+
 } // namespace duckdb
