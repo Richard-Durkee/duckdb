@@ -29,6 +29,8 @@ struct GroupKeyEncodingCostInput {
 	idx_t grouping_sets = 1;
 	//! Threads that execute the query
 	idx_t threads = 1;
+	//! The number of strings that are interned together as one tuple (one for a single group column)
+	idx_t key_count = 1;
 };
 
 struct GroupKeyEncodingDecision {

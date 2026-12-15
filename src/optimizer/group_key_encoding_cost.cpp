@@ -24,6 +24,13 @@ double CascadeWeight() {
 double InternPerRow() {
 	return 250;
 }
+//! CPU nanoseconds that every string after the first costs when the strings of a row are interned as one tuple (hash
+//! and compare, no second lock and probe)
+double InternPerExtraString() {
+	return 25;
+}
+//! The strings of a tuple share one hash table row, so the saving per group grows less than with the strings
+constexpr idx_t TUPLE_GROUP_SAVING_STRINGS = 3;
 //! CPU nanoseconds to look up one output group
 double ResolvePerGroup() {
 	return 25;
@@ -89,11 +96,17 @@ GroupKeyEncodingDecision DecideGroupKeyEncoding(const GroupKeyEncodingCostInput 
 	    MinValue<double>(1, MaxValue<double>(0, static_cast<double>(static_cast<int64_t>(input.dimension_rows) -
 	                                                                static_cast<int64_t>(CACHE_RESIDENT_ROWS)) /
 	                                                (FULL_SAVING_ROWS - CACHE_RESIDENT_ROWS)));
+	const double keys = static_cast<double>(MaxValue<idx_t>(input.key_count, 1));
+	const double group_keys =
+	    static_cast<double>(MinValue<idx_t>(MaxValue<idx_t>(input.key_count, 1), TUPLE_GROUP_SAVING_STRINGS));
+	const double intern = c + (keys - 1) * InternPerExtraString();
 	result.benefit_cpu_ns =
-	    (static_cast<double>(input.input_rows) * (1 + cascade * (levels - 1)) * b + groups * s) * cache_factor;
-	result.cost_cpu_ns = static_cast<double>(input.dimension_rows) * c + groups * r;
+	    (static_cast<double>(input.input_rows) * (1 + cascade * (levels - 1)) * b * keys + groups * s * group_keys) *
+	    cache_factor;
+	result.cost_cpu_ns = static_cast<double>(input.dimension_rows) * intern + groups * r * keys;
 	result.benefit_wall_ns = result.benefit_cpu_ns / threads;
-	result.cost_wall_ns = static_cast<double>(input.dimension_rows) * c / scan_threads + groups * r / threads;
+	result.cost_wall_ns =
+	    static_cast<double>(input.dimension_rows) * intern / scan_threads + groups * r * keys / threads;
 	result.encode = result.benefit_cpu_ns >= k * result.cost_cpu_ns &&
 	                result.benefit_wall_ns >= k * result.cost_wall_ns &&
 	                result.benefit_wall_ns - result.cost_wall_ns >= floor_ns;

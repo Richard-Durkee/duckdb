@@ -64,49 +64,81 @@ struct GroupKeyBudget {
 
 namespace {
 
-//! The dictionary of one encoded group column. Every distinct string gets an id. The dictionary is split into shards
-//! by the hash of the string, so that many threads can intern the strings of the dimension at the same time. The id
-//! combines the shard with the position in the shard. Every shard is an open-addressing hash table that stores the
-//! hash next to the position of the string, and a string heap that owns the strings that are not inlined.
+//! The dictionary of one encoded group key. The key is one string, or a tuple of strings that come from one relation
+//! (a NULL is a value of its own inside a tuple). Every distinct key gets an id. The dictionary is split into shards
+//! by the hash of the key, so that many threads can intern the keys of the dimension at the same time. The id combines
+//! the shard with the position in the shard. Every shard is an open-addressing hash table that stores the hash next to
+//! the position of the key, and a string heap that owns the strings that are not inlined.
 struct GroupKeyDictionary {
 	static constexpr idx_t SHARD_COUNT = 64;
 	static constexpr idx_t INITIAL_CAPACITY = 256;
+	//! The keys of a shard are stored in blocks of this many keys
+	static constexpr idx_t BLOCK_ENTRIES = 1024;
+	//! A tuple records which of its strings are NULL in one 64 bit mask
+	static constexpr idx_t MAX_WIDTH = 32;
 
 	struct Slot {
 		hash_t hash;
-		//! The position of the string in the shard plus one, zero for an empty slot
+		//! The position of the key in the shard plus one, zero for an empty slot
 		uint32_t position_plus_one;
 	};
 
 	//! The memory of a shard is allocated through the allocator of the buffer manager, so that it counts towards the
 	//! memory limit
 	struct Shard {
-		explicit Shard(Allocator &allocator_p) : allocator(allocator_p), heap(allocator_p) {
+		Shard(Allocator &allocator_p, idx_t width_p) : allocator(allocator_p), heap(allocator_p), width(width_p) {
 		}
 
 		mutex lock;
 		Allocator &allocator;
 		StringHeap heap;
-		AllocatedData values_data;
+		//! The number of strings of a key
+		idx_t width;
+		//! The keys are stored in blocks that never move, so that the strings can be looked up without the lock: a
+		//! block holds BLOCK_ENTRIES keys, width strings each, followed by the NULL masks of the keys (for tuples)
+		vector<AllocatedData> blocks;
+		//! The addresses of the blocks. The directory is replaced when it is full, the old ones stay alive for readers
+		atomic<data_ptr_t *> directory {nullptr};
+		idx_t directory_capacity = 0;
+		vector<AllocatedData> directories;
+		//! The keys that readers may look up
+		atomic<idx_t> published_count {0};
 		idx_t value_count = 0;
-		idx_t value_capacity = 0;
 		AllocatedData slots_data;
 		idx_t slot_capacity = 0;
 
-		string_t *Values() {
-			return reinterpret_cast<string_t *>(values_data.get());
-		}
 		Slot *Slots() {
 			return reinterpret_cast<Slot *>(slots_data.get());
 		}
-		void GrowValues() {
-			const auto new_capacity = MaxValue<idx_t>(value_capacity * 2, INITIAL_CAPACITY);
-			auto new_data = allocator.Allocate(new_capacity * sizeof(string_t));
-			if (value_count > 0) {
-				memcpy(new_data.get(), values_data.get(), value_count * sizeof(string_t));
+		idx_t BlockBytes() const {
+			return BLOCK_ENTRIES * (width * sizeof(string_t) + (width > 1 ? sizeof(uint64_t) : 0));
+		}
+		string_t *ValuesAt(data_ptr_t const *dir, idx_t position) const {
+			return reinterpret_cast<string_t *>(dir[position / BLOCK_ENTRIES]) + (position % BLOCK_ENTRIES) * width;
+		}
+		uint64_t &MaskAt(data_ptr_t const *dir, idx_t position) const {
+			auto masks =
+			    reinterpret_cast<uint64_t *>(dir[position / BLOCK_ENTRIES] + BLOCK_ENTRIES * width * sizeof(string_t));
+			return masks[position % BLOCK_ENTRIES];
+		}
+		//! Makes room for one more key (the lock is held)
+		void ReserveValue() {
+			if (value_count < blocks.size() * BLOCK_ENTRIES) {
+				return;
 			}
-			values_data = std::move(new_data);
-			value_capacity = new_capacity;
+			if (blocks.size() == directory_capacity) {
+				const auto new_capacity = MaxValue<idx_t>(directory_capacity * 2, 16);
+				auto new_directory = allocator.Allocate(new_capacity * sizeof(data_ptr_t));
+				auto new_entries = reinterpret_cast<data_ptr_t *>(new_directory.get());
+				for (idx_t i = 0; i < blocks.size(); i++) {
+					new_entries[i] = blocks[i].get();
+				}
+				directory.store(new_entries, std::memory_order_release);
+				directories.push_back(std::move(new_directory));
+				directory_capacity = new_capacity;
+			}
+			blocks.push_back(allocator.Allocate(BlockBytes()));
+			directory.load(std::memory_order_relaxed)[blocks.size() - 1] = blocks.back().get();
 		}
 		void GrowSlots() {
 			const auto new_capacity = MaxValue<idx_t>(slot_capacity * 2, INITIAL_CAPACITY);
@@ -134,21 +166,31 @@ struct GroupKeyDictionary {
 
 	//! The dictionary cannot spill: it declines to grow beyond this many bytes (an estimate: strings that do not fit
 	//! inline, the string references and twice the hash slots), with an error that says what to do
-	GroupKeyDictionary(Allocator &allocator, shared_ptr<GroupKeyBudget> budget_p) : budget(std::move(budget_p)) {
+	GroupKeyDictionary(Allocator &allocator, shared_ptr<GroupKeyBudget> budget_p, idx_t width_p = 1)
+	    : width(width_p), budget(std::move(budget_p)) {
+		D_ASSERT(width >= 1 && width <= MAX_WIDTH);
 		for (idx_t i = 0; i < SHARD_COUNT; i++) {
-			shards.push_back(make_uniq<Shard>(allocator));
+			shards.push_back(make_uniq<Shard>(allocator, width));
 		}
 	}
 
+	idx_t width;
 	vector<unique_ptr<Shard>> shards;
 	shared_ptr<GroupKeyBudget> budget;
 	//! What a serialized plan names the dictionary by, see GroupKeyDictionaryRegistry
 	uint64_t registry_nonce = 0;
 	uint64_t registry_sequence = 0;
 
-	void Account(idx_t string_length) {
-		const auto bytes =
-		    sizeof(string_t) + 2 * sizeof(Slot) + (string_length > string_t::INLINE_LENGTH ? string_length : 0);
+	//! The bytes that a new key takes
+	idx_t EntryBytes(idx_t string_bytes) const {
+		return width * sizeof(string_t) + 2 * sizeof(Slot) + (width > 1 ? sizeof(uint64_t) : 0) + string_bytes;
+	}
+
+	//! Counts the bytes that new keys took against the budget of the query
+	void Account(idx_t bytes) {
+		if (bytes == 0) {
+			return;
+		}
 		if (budget->used_bytes.fetch_add(bytes) + bytes > budget->runtime_limit) {
 			throw OutOfMemoryException(
 			    "The dictionaries of the encoded group keys need more than %s, a third of the memory_limit. The "
@@ -158,20 +200,54 @@ struct GroupKeyDictionary {
 		}
 	}
 
-	int32_t Intern(const string_t &input) {
-		const auto hash = Hash(input);
-		const auto shard_index = hash % SHARD_COUNT;
-		auto &shard = *shards[shard_index];
-		lock_guard<mutex> guard(shard.lock);
+	//! The hash of a key. A NULL string of a tuple hashes as a constant (the mask tells it from a string)
+	static hash_t HashKey(const string_t *input, uint64_t null_mask, idx_t width) {
+		if (width == 1) {
+			return Hash(input[0]);
+		}
+		hash_t result = 0;
+		for (idx_t i = 0; i < width; i++) {
+			const auto h = (null_mask >> i) & 1 ? static_cast<hash_t>(0x9e3779b97f4a7c15ULL) : Hash(input[i]);
+			result = i == 0 ? h : CombineHashScalar(result, h);
+		}
+		return result;
+	}
+
+	//! Whether the key at the position equals the input
+	static bool Equal(const string_t *stored, uint64_t stored_mask, const string_t *input, uint64_t null_mask,
+	                  idx_t width) {
+		if (width == 1) {
+			return stored[0] == input[0];
+		}
+		if (stored_mask != null_mask) {
+			return false;
+		}
+		for (idx_t i = 0; i < width; i++) {
+			if (!((null_mask >> i) & 1) && !(stored[i] == input[i])) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	//! Interns the key at the position of a shard, which the caller has locked. The strings that are NULL (bit i of the
+	//! mask) are not read. Returns the id, and adds the bytes that the dictionary grows by to `new_bytes`
+	int32_t InternLocked(Shard &shard, idx_t shard_index, hash_t hash, const string_t *input, uint64_t null_mask,
+	                     idx_t &new_bytes) {
 		if (shard.slot_capacity == 0) {
 			shard.GrowSlots();
 		}
 		const auto mask = shard.slot_capacity - 1;
 		auto index = (hash / SHARD_COUNT) & mask;
+		const auto directory = shard.directory.load(std::memory_order_relaxed);
 		while (shard.Slots()[index].position_plus_one != 0) {
 			auto &slot = shard.Slots()[index];
-			if (slot.hash == hash && shard.Values()[slot.position_plus_one - 1] == input) {
-				return UnsafeNumericCast<int32_t>((slot.position_plus_one - 1) * SHARD_COUNT + shard_index);
+			if (slot.hash == hash) {
+				const auto stored = slot.position_plus_one - 1;
+				if (Equal(shard.ValuesAt(directory, stored), width > 1 ? shard.MaskAt(directory, stored) : 0, input,
+				          null_mask, width)) {
+					return UnsafeNumericCast<int32_t>(stored * SHARD_COUNT + shard_index);
+				}
 			}
 			index = (index + 1) & mask;
 		}
@@ -179,11 +255,24 @@ struct GroupKeyDictionary {
 		if (position >= static_cast<idx_t>(NumericLimits<int32_t>::Maximum()) / SHARD_COUNT) {
 			throw OutOfRangeException("Too many distinct group keys to encode");
 		}
-		if (shard.value_count == shard.value_capacity) {
-			shard.GrowValues();
+		shard.ReserveValue();
+		idx_t string_bytes = 0;
+		for (idx_t i = 0; i < width; i++) {
+			if (!((null_mask >> i) & 1) && input[i].GetSize() > string_t::INLINE_LENGTH) {
+				string_bytes += input[i].GetSize();
+			}
 		}
-		Account(input.GetSize());
-		shard.Values()[shard.value_count++] = shard.heap.AddBlob(input);
+		new_bytes += EntryBytes(string_bytes);
+		const auto current = shard.directory.load(std::memory_order_relaxed);
+		auto values = shard.ValuesAt(current, position);
+		for (idx_t i = 0; i < width; i++) {
+			values[i] = (null_mask >> i) & 1 ? string_t(uint32_t(0)) : shard.heap.AddBlob(input[i]);
+		}
+		if (width > 1) {
+			shard.MaskAt(current, position) = null_mask;
+		}
+		shard.value_count++;
+		shard.published_count.store(shard.value_count, std::memory_order_release);
 		shard.Slots()[index] = Slot {hash, UnsafeNumericCast<uint32_t>(position + 1)};
 		if (shard.value_count * 2 > shard.slot_capacity) {
 			shard.GrowSlots();
@@ -191,32 +280,112 @@ struct GroupKeyDictionary {
 		return UnsafeNumericCast<int32_t>(position * SHARD_COUNT + shard_index);
 	}
 
-	string_t Resolve(int32_t id) {
+	//! Interns the keys of the rows of a chunk. The rows are sorted by shard, so that every shard is locked once per
+	//! chunk and not once per row. A key whose strings are all NULL gets no id (NULL), and every other key gets one
+	void InternChunk(vector<UnifiedVectorFormat> &formats, idx_t count, Vector &result) {
+		result.SetVectorType(VectorType::FLAT_VECTOR);
+		auto result_data = FlatVector::GetDataMutable<int32_t>(result);
+		// the mask of a key whose strings are all NULL: a single string that is NULL, or a tuple of NULLs
+		const uint64_t all_null = (uint64_t(1) << width) - 1;
+		vector<hash_t> hashes(count);
+		vector<uint64_t> null_masks(width > 1 ? count : 0);
+		vector<uint32_t> shard_of(count);
+		idx_t shard_rows[SHARD_COUNT + 1] = {0};
+		string_t inputs[MAX_WIDTH];
+		for (idx_t row = 0; row < count; row++) {
+			uint64_t null_mask = 0;
+			for (idx_t i = 0; i < width; i++) {
+				const auto index = formats[i].sel->get_index(row);
+				if (!formats[i].validity.RowIsValid(index)) {
+					null_mask |= uint64_t(1) << i;
+				} else {
+					inputs[i] = UnifiedVectorFormat::GetData<string_t>(formats[i])[index];
+				}
+			}
+			if (null_mask == all_null) {
+				// a key without a string gets no id, so that it groups with the rows that an outer join filled with
+				// NULLs
+				FlatVector::SetNull(result, row, true);
+				shard_of[row] = UnsafeNumericCast<uint32_t>(SHARD_COUNT);
+				continue;
+			}
+			if (width > 1) {
+				null_masks[row] = null_mask;
+			}
+			hashes[row] = HashKey(inputs, null_mask, width);
+			shard_of[row] = UnsafeNumericCast<uint32_t>(hashes[row] % SHARD_COUNT);
+			shard_rows[shard_of[row] + 1]++;
+		}
+		for (idx_t i = 0; i < SHARD_COUNT; i++) {
+			shard_rows[i + 1] += shard_rows[i];
+		}
+		vector<idx_t> order(shard_rows[SHARD_COUNT]);
+		{
+			idx_t cursor[SHARD_COUNT];
+			memcpy(cursor, shard_rows, sizeof(cursor));
+			for (idx_t row = 0; row < count; row++) {
+				if (shard_of[row] != SHARD_COUNT) {
+					order[cursor[shard_of[row]]++] = row;
+				}
+			}
+		}
+		idx_t new_bytes = 0;
+		for (idx_t shard_index = 0; shard_index < SHARD_COUNT; shard_index++) {
+			if (shard_rows[shard_index] == shard_rows[shard_index + 1]) {
+				continue;
+			}
+			auto &shard = *shards[shard_index];
+			lock_guard<mutex> guard(shard.lock);
+			for (idx_t i = shard_rows[shard_index]; i < shard_rows[shard_index + 1]; i++) {
+				const auto row = order[i];
+				uint64_t null_mask = width > 1 ? null_masks[row] : 0;
+				for (idx_t c = 0; c < width; c++) {
+					if (!((null_mask >> c) & 1)) {
+						const auto index = formats[c].sel->get_index(row);
+						inputs[c] = UnifiedVectorFormat::GetData<string_t>(formats[c])[index];
+					}
+				}
+				result_data[row] = InternLocked(shard, shard_index, hashes[row], inputs, null_mask, new_bytes);
+			}
+		}
+		Account(new_bytes);
+	}
+
+	//! The string of the component of a key, false if it is NULL
+	bool Resolve(int32_t id, idx_t component, string_t &result) {
 		if (id < 0) {
 			throw InternalException("Invalid group key id");
 		}
 		auto &shard = *shards[static_cast<idx_t>(id) % SHARD_COUNT];
-		lock_guard<mutex> guard(shard.lock);
 		const auto position = static_cast<idx_t>(id) / SHARD_COUNT;
-		if (position >= shard.value_count) {
+		// the keys of the ids that were handed out are published, and are never moved
+		if (position >= shard.published_count.load(std::memory_order_acquire) || component >= width) {
 			throw InternalException("Invalid group key id");
 		}
-		return shard.Values()[position];
+		const auto directory = shard.directory.load(std::memory_order_acquire);
+		if (width > 1 && (shard.MaskAt(directory, position) >> component) & 1) {
+			return false;
+		}
+		result = shard.ValuesAt(directory, position)[component];
+		return true;
 	}
 };
 
 struct GroupKeyDictionaryBindData : public FunctionData {
-	explicit GroupKeyDictionaryBindData(shared_ptr<GroupKeyDictionary> dictionary_p)
-	    : dictionary(std::move(dictionary_p)) {
+	explicit GroupKeyDictionaryBindData(shared_ptr<GroupKeyDictionary> dictionary_p, idx_t component_p = 0)
+	    : dictionary(std::move(dictionary_p)), component(component_p) {
 	}
 
 	shared_ptr<GroupKeyDictionary> dictionary;
+	//! For a function that looks a string up: which string of the key it returns
+	idx_t component;
 
 	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<GroupKeyDictionaryBindData>(dictionary);
+		return make_uniq<GroupKeyDictionaryBindData>(dictionary, component);
 	}
 	bool Equals(const FunctionData &other_p) const override {
-		return dictionary == other_p.Cast<GroupKeyDictionaryBindData>().dictionary;
+		auto &other = other_p.Cast<GroupKeyDictionaryBindData>();
+		return dictionary == other.dictionary && component == other.component;
 	}
 };
 
@@ -231,17 +400,31 @@ struct GroupKeyDictionaryHolder : public AuxiliaryDataHolder {
 void GroupKeyInternFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &bind_data = state.expr.Cast<BoundFunctionExpression>().BindInfo()->Cast<GroupKeyDictionaryBindData>();
 	auto &dictionary = *bind_data.dictionary;
-	UnaryExecutor::Execute<string_t, int32_t>(
-	    args.data[0], result, args.size(), [&](const string_t &input) { return dictionary.Intern(input); },
-	    FunctionErrors::CAN_THROW_RUNTIME_ERROR);
+	if (args.ColumnCount() != dictionary.width) {
+		throw InternalException("The group key dictionary expects %llu strings per key", dictionary.width);
+	}
+	vector<UnifiedVectorFormat> formats(dictionary.width);
+	for (idx_t i = 0; i < dictionary.width; i++) {
+		args.data[i].ToUnifiedFormat(args.size(), formats[i]);
+	}
+	dictionary.InternChunk(formats, args.size(), result);
 }
 
 void GroupKeyResolveFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &bind_data = state.expr.Cast<BoundFunctionExpression>().BindInfo()->Cast<GroupKeyDictionaryBindData>();
 	auto &dictionary = *bind_data.dictionary;
-	UnaryExecutor::Execute<int32_t, string_t>(
-	    args.data[0], result, args.size(), [&](int32_t id) { return dictionary.Resolve(id); },
-	    FunctionErrors::CANNOT_ERROR);
+	const auto component = bind_data.component;
+	UnifiedVectorFormat format;
+	args.data[0].ToUnifiedFormat(args.size(), format);
+	auto ids = UnifiedVectorFormat::GetData<int32_t>(format);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto result_data = FlatVector::GetDataMutable<string_t>(result);
+	for (idx_t row = 0; row < args.size(); row++) {
+		const auto index = format.sel->get_index(row);
+		if (!format.validity.RowIsValid(index) || !dictionary.Resolve(ids[index], component, result_data[row])) {
+			FlatVector::SetNull(result, row, true);
+		}
+	}
 	result.AddAuxiliaryData(make_uniq<GroupKeyDictionaryHolder>(bind_data.dictionary));
 }
 
@@ -321,18 +504,20 @@ void GroupKeySerialize(Serializer &serializer, const optional_ptr<const Function
 	auto &dictionary = *bind_data_p->Cast<GroupKeyDictionaryBindData>().dictionary;
 	serializer.WriteProperty(100, "registry_nonce", dictionary.registry_nonce);
 	serializer.WriteProperty(101, "registry_sequence", dictionary.registry_sequence);
+	serializer.WriteProperty(102, "component", bind_data_p->Cast<GroupKeyDictionaryBindData>().component);
 }
 
 unique_ptr<FunctionData> GroupKeyDeserialize(Deserializer &deserializer) {
 	auto nonce = deserializer.ReadProperty<uint64_t>(100, "registry_nonce");
 	auto sequence = deserializer.ReadProperty<uint64_t>(101, "registry_sequence");
+	auto component = deserializer.ReadProperty<idx_t>(102, "component");
 	auto dictionary = GroupKeyDictionaryRegistry::Find(deserializer.Get<ClientContext &>(), nonce, sequence);
 	if (!dictionary) {
 		throw SerializationException("The dictionary of the encoded group keys of this plan does not exist in this "
 		                             "connection: a plan with encoded group keys can only be deserialized by the "
 		                             "connection that created it, while the query that created it is alive");
 	}
-	return make_uniq<GroupKeyDictionaryBindData>(std::move(dictionary));
+	return make_uniq<GroupKeyDictionaryBindData>(std::move(dictionary), component);
 }
 
 unique_ptr<FunctionData> GroupKeyInternDeserialize(Deserializer &deserializer, BoundScalarFunction &) {
@@ -351,10 +536,15 @@ unique_ptr<FunctionData> GroupKeyBind(BindScalarFunctionInput &) {
 }
 
 ScalarFunction GroupKeyInternFunctionDefinition() {
-	// the function is volatile because it assigns ids: this keeps the optimizer from moving the interning above a join
-	ScalarFunction function(Identifier("__internal_group_key_intern"), {LogicalType::VARCHAR}, LogicalType::INTEGER,
-	                        GroupKeyInternFunction, GroupKeyBind, nullptr, nullptr, LogicalType(LogicalTypeId::INVALID),
+	// the function is volatile because it assigns ids: this keeps the optimizer from moving the interning above a join.
+	// It takes the strings of the key: one for a single string, several for a tuple
+	ScalarFunction function(Identifier("__internal_group_key_intern"), {}, LogicalType::INTEGER, GroupKeyInternFunction,
+	                        GroupKeyBind, nullptr, nullptr, LogicalType(LogicalTypeId::INVALID),
 	                        FunctionStability::VOLATILE);
+	function.GetSignature().AddParameter("value", LogicalType::VARCHAR);
+	function.GetSignature().AddArgs("args", LogicalType::VARCHAR);
+	// a NULL string is a value of a tuple, so the function reads the NULLs itself
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	function.SetSerializeCallback(GroupKeySerialize);
 	function.SetDeserializeCallback(GroupKeyInternDeserialize);
 	return function;
@@ -369,30 +559,40 @@ ScalarFunction GroupKeyResolveFunctionDefinition(const LogicalType &type) {
 }
 
 unique_ptr<Expression> CreateInternExpression(const shared_ptr<GroupKeyDictionary> &dictionary,
-                                              unique_ptr<Expression> child) {
+                                              vector<unique_ptr<Expression>> arguments) {
 	BoundScalarFunction bound_function(GroupKeyInternFunctionDefinition());
 	bound_function.SetReturnType(LogicalType::INTEGER);
-	vector<unique_ptr<Expression>> arguments;
-	arguments.push_back(std::move(child));
 	return make_uniq<BoundFunctionExpression>(std::move(bound_function), std::move(arguments),
 	                                          make_uniq<GroupKeyDictionaryBindData>(dictionary));
 }
 
-//! The strings have the type of the group key: a VARCHAR that carries an alias (such as JSON) keeps it
+unique_ptr<Expression> CreateInternExpression(const shared_ptr<GroupKeyDictionary> &dictionary,
+                                              unique_ptr<Expression> child) {
+	vector<unique_ptr<Expression>> arguments;
+	arguments.push_back(std::move(child));
+	return CreateInternExpression(dictionary, std::move(arguments));
+}
+
+//! The strings have the type of the group key: a VARCHAR that carries an alias (such as JSON) keeps it. The component
+//! says which string of a tuple is looked up
 unique_ptr<Expression> CreateResolveExpression(const shared_ptr<GroupKeyDictionary> &dictionary,
-                                               unique_ptr<Expression> child, const LogicalType &type) {
+                                               unique_ptr<Expression> child, const LogicalType &type,
+                                               idx_t component = 0) {
 	BoundScalarFunction bound_function(GroupKeyResolveFunctionDefinition(type));
 	bound_function.SetReturnType(type);
 	vector<unique_ptr<Expression>> arguments;
 	arguments.push_back(std::move(child));
 	return make_uniq<BoundFunctionExpression>(std::move(bound_function), std::move(arguments),
-	                                          make_uniq<GroupKeyDictionaryBindData>(dictionary));
+	                                          make_uniq<GroupKeyDictionaryBindData>(dictionary, component));
 }
 
 idx_t Scaled(idx_t value, double scale) {
 	return static_cast<idx_t>(static_cast<double>(value) * scale);
 }
 
+//! A tuple of fewer strings than this is not worth its dictionary: the strings of the tuple would have been interned
+//! one by one in small dictionaries that stay in the cache, so the tuple only wins when it replaces many strings
+constexpr idx_t MIN_TUPLE_WIDTH = 3;
 //! The dictionary of a relation with more rows than this is not worth building
 constexpr idx_t MAX_DICTIONARY_RELATION_ROWS = 100000000;
 //! The memory that a dictionary entry takes: the string, its slot in the hash table, and the string reference
@@ -762,22 +962,28 @@ bool IsPushdownCandidate(LogicalAggregate &aggr, unique_ptr<LogicalOperator> *sl
 	return true;
 }
 
+//! What a lookup expression looks up
+struct ResolveInfo {
+	shared_ptr<GroupKeyDictionary> dictionary;
+	idx_t component = 0;
+};
+
 //! The dictionary of an expression that looks a string up again, if it is one
-shared_ptr<GroupKeyDictionary> GetResolveDictionary(const Expression &expr) {
+ResolveInfo GetResolveDictionary(const Expression &expr) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
 	    expr.GetReturnType().id() != LogicalTypeId::VARCHAR) {
-		return nullptr;
+		return ResolveInfo();
 	}
 	auto &function = expr.Cast<BoundFunctionExpression>();
 	if (!function.BindInfo()) {
-		return nullptr;
+		return ResolveInfo();
 	}
 	auto bind_data = dynamic_cast<const GroupKeyDictionaryBindData *>(function.BindInfo().get());
 	if (!bind_data || function.GetChildren().size() != 1 ||
 	    function.GetChildren()[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-		return nullptr;
+		return ResolveInfo();
 	}
-	return bind_data->dictionary;
+	return ResolveInfo {bind_data->dictionary, bind_data->component};
 }
 
 idx_t CountReferences(const Expression &expr, const column_binding_map_t<ColumnBinding> &bindings) {
@@ -799,6 +1005,29 @@ struct EncodedGroup {
 	vector<LogicalProjection *> passing;
 	//! The expression of the columns of the producer that the group is, if it is not a column of the producer
 	unique_ptr<Expression> expression;
+	//! If the dictionary holds tuples: which string of the tuple this group is
+	idx_t component = 0;
+};
+
+//! A group (a column or an expression of the columns of one relation) that can be interned where its relation is
+//! scanned
+struct GroupKeyCandidate {
+	//! The scan (or the projection that computes the string) in its parent
+	unique_ptr<LogicalOperator> *slot = nullptr;
+	ColumnBinding binding;
+	vector<LogicalProjection *> passing;
+	unique_ptr<Expression> expression;
+	idx_t producer_cardinality = 0;
+	idx_t bytes_per_key = 0;
+};
+
+//! The strings of a tuple are interned together: one id for the strings of one row of the relation
+struct EncodedTuple {
+	shared_ptr<GroupKeyDictionary> dictionary;
+	//! The groups of the aggregate that are the strings of the tuple, in the order of the tuple
+	vector<idx_t> members;
+	//! The column that holds the id at the aggregate
+	ColumnBinding binding;
 };
 
 } // namespace
@@ -861,8 +1090,9 @@ bool GroupKeyEncoding::TryEncode(unique_ptr<LogicalOperator> &op) {
 	// tests (and experiments) can force the encoding of every group key of a smaller scan
 	const bool force = Settings::Get<DebugForceGroupKeyEncodingSetting>(optimizer.context);
 	const auto threads = NumericCast<idx_t>(TaskScheduler::GetScheduler(optimizer.context).NumberOfThreads());
-	auto decide = [&](idx_t dimension_rows, idx_t input_rows) {
+	auto decide = [&](idx_t dimension_rows, idx_t input_rows, idx_t key_count) {
 		GroupKeyEncodingCostInput cost_input;
+		cost_input.key_count = key_count;
 		cost_input.early = !after_join_order;
 		cost_input.input_rows = input_rows;
 		cost_input.dimension_rows = dimension_rows;
@@ -888,7 +1118,7 @@ bool GroupKeyEncoding::TryEncode(unique_ptr<LogicalOperator> &op) {
 	// that relation has. Every one of those rows was interned, so such a key cannot pay for its dictionary. The
 	// grouping sets are encoded before the pushdown, so their input rows have to be estimated with it in mind.
 	const bool pushdown_enabled = !optimizer.OptimizerDisabled(OptimizerType::PARTIAL_AGGREGATE_PUSHDOWN);
-	auto is_worthwhile = [&](idx_t dimension_rows_p, idx_t bytes_per_key, idx_t group_idx, bool free_rider_round,
+	auto is_worthwhile = [&](idx_t dimension_rows_p, idx_t bytes_per_key, idx_t key_count, bool free_rider_round,
 	                         bool pre_aggregated) {
 		const auto dimension_rows = Scaled(dimension_rows_p, dim_scale);
 		if (dimension_rows == 0 || dimension_rows > MAX_DICTIONARY_RELATION_ROWS) {
@@ -907,13 +1137,13 @@ bool GroupKeyEncoding::TryEncode(unique_ptr<LogicalOperator> &op) {
 			largest_scan = LargestScan(optimizer.context, *aggr.children[0]);
 		}
 		if (!force && !free_rider_round && !input_estimated) {
-			if (!decide(dimension_rows, largest_scan).encode) {
+			if (!decide(dimension_rows, largest_scan, key_count).encode) {
 				return false;
 			}
 			idx_t bounded = largest_scan;
 			if (after_join_order) {
 				bounded = BoundedInputRows(optimizer.context, *aggr.children[0]);
-				if (!decide(dimension_rows, bounded).encode) {
+				if (!decide(dimension_rows, bounded, key_count).encode) {
 					return false;
 				}
 			}
@@ -927,7 +1157,7 @@ bool GroupKeyEncoding::TryEncode(unique_ptr<LogicalOperator> &op) {
 			input_estimated = true;
 			input_rows = largest_scan;
 		}
-		const auto decision = decide(dimension_rows, input_rows);
+		const auto decision = decide(dimension_rows, input_rows, key_count);
 		bool encode = force ? dimension_rows < largest_scan : decision.encode;
 		if (!encode && free_rider_round && IsFreeRider(decision, encoded_benefit_ns)) {
 			encode = true;
@@ -940,77 +1170,156 @@ bool GroupKeyEncoding::TryEncode(unique_ptr<LogicalOperator> &op) {
 	// the scan slot (in its parent) and the encoded groups of that scan
 	vector<pair<unique_ptr<LogicalOperator> *, vector<EncodedGroup>>> scans;
 	vector<bool> encoded_group(aggr.groups.size(), false);
+	vector<EncodedTuple> tuples;
+	// the scan or projection that produces a group, if the group can be interned where it is produced
+	auto find_candidate = [&](idx_t group_idx, GroupKeyCandidate &candidate) {
+		auto &group = *aggr.groups[group_idx];
+		if (group.GetReturnType().id() != LogicalTypeId::VARCHAR ||
+		    !StringType::GetCollation(group.GetReturnType()).empty()) {
+			return false;
+		}
+		Producer found;
+		bool found_producer;
+		if (group.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			found_producer = group.Cast<BoundColumnRefExpression>().Depth() == 0 &&
+			                 FindProducer(aggr.children[0], group.Cast<BoundColumnRefExpression>().Binding(), found);
+		} else {
+			// an expression of the columns of one relation, below joins
+			found_producer = FindExpressionProducer(aggr.children[0], group, found);
+		}
+		if (!found_producer) {
+			return false;
+		}
+		candidate.slot = found.slot;
+		candidate.binding = found.binding;
+		auto &producer = **candidate.slot;
+		candidate.bytes_per_key = ESTIMATED_BYTES_PER_KEY;
+		if (producer.type == LogicalOperatorType::LOGICAL_GET) {
+			auto &get = producer.Cast<LogicalGet>();
+			if (!get.projection_ids.empty() || !get.projected_input.empty() || !get.children.empty() ||
+			    get.GetColumnIds().empty()) {
+				return false;
+			}
+			candidate.producer_cardinality = get.EstimateCardinality(optimizer.context);
+			if (!found.expression) {
+				candidate.bytes_per_key =
+				    EstimateBytesPerKey(optimizer.context, get, found.binding.column_index.GetIndex());
+			}
+		} else {
+			if (!IsSimpleScanChain(*producer.children[0])) {
+				return false;
+			}
+			candidate.producer_cardinality = LargestScan(optimizer.context, producer);
+		}
+		if (found.expression) {
+			// the id has to be handed on by every projection between the relation and the aggregate
+			found.passing.clear();
+			CollectProjectionsToSlot(aggr.children[0], candidate.slot, found.passing);
+		}
+		candidate.passing = std::move(found.passing);
+		candidate.expression = std::move(found.expression);
+		return true;
+	};
+	auto scan_of_slot = [&](unique_ptr<LogicalOperator> *slot) -> vector<EncodedGroup> & {
+		for (auto &scan : scans) {
+			if (scan.first == slot) {
+				return scan.second;
+			}
+		}
+		scans.emplace_back(slot, vector<EncodedGroup>());
+		return scans.back().second;
+	};
+	// The strings of one relation that are not worth interning one by one may be worth interning together as one
+	// tuple: one id per row of the relation, and one integer in the hash table of the aggregate in place of all of the
+	// strings. The tuple is the key, so the groups stay the same whether or not the strings of the relation are unique.
+	// Strings that repeat a lot are better off on their own, in small dictionaries that stay in the cache.
+	auto try_tuples = [&]() {
+		if (aggr.grouping_sets.size() <= 1 && aggr.grouping_functions.empty() && !aggr.preserve_input_order) {
+			vector<pair<unique_ptr<LogicalOperator> *, vector<pair<idx_t, GroupKeyCandidate>>>> by_slot;
+			for (idx_t group_idx = 0; group_idx < aggr.groups.size(); group_idx++) {
+				if (encoded_group[group_idx]) {
+					continue;
+				}
+				GroupKeyCandidate candidate;
+				if (!find_candidate(group_idx, candidate)) {
+					continue;
+				}
+				vector<pair<idx_t, GroupKeyCandidate>> *members = nullptr;
+				for (auto &entry : by_slot) {
+					if (entry.first == candidate.slot) {
+						members = &entry.second;
+					}
+				}
+				if (!members) {
+					by_slot.emplace_back(candidate.slot, vector<pair<idx_t, GroupKeyCandidate>>());
+					members = &by_slot.back().second;
+				}
+				members->emplace_back(group_idx, std::move(candidate));
+			}
+			for (auto &entry : by_slot) {
+				auto &members = entry.second;
+				if (members.size() < MIN_TUPLE_WIDTH || members.size() > GroupKeyDictionary::MAX_WIDTH) {
+					continue;
+				}
+				idx_t bytes_per_key = 0;
+				for (auto &member : members) {
+					bytes_per_key += member.second.bytes_per_key;
+				}
+				const auto producer_cardinality = members[0].second.producer_cardinality;
+				if (!is_worthwhile(producer_cardinality, bytes_per_key, members.size(), false, false)) {
+					continue;
+				}
+				budget->planned_bytes += Scaled(producer_cardinality, dim_scale) * bytes_per_key;
+				EncodedTuple tuple;
+				tuple.dictionary = make_shared_ptr<GroupKeyDictionary>(BufferAllocator::Get(optimizer.context), budget,
+				                                                       members.size());
+				GroupKeyDictionaryRegistry::Register(optimizer.context, *tuple.dictionary, tuple.dictionary);
+				auto &encoded = scan_of_slot(entry.first);
+				for (idx_t component = 0; component < members.size(); component++) {
+					auto &member = members[component];
+					encoded_group[member.first] = true;
+					tuple.members.push_back(member.first);
+					encoded.push_back(EncodedGroup {member.first, member.second.binding.column_index, tuple.dictionary,
+					                                std::move(member.second.passing),
+					                                std::move(member.second.expression), component});
+				}
+				tuples.push_back(std::move(tuple));
+			}
+		}
+	};
+	if (force) {
+		// the tests want the tuples, which the strings would otherwise take one by one
+		try_tuples();
+	}
 	// a second round takes in the keys that cost next to nothing, once the aggregate is encoded anyway: the strings
 	// of the dimension are small, and no string is left in the rows of the hash table
 	for (idx_t round = 0; round < 2; round++) {
+		if (round == 1 && !force) {
+			try_tuples();
+		}
 		for (idx_t group_idx = 0; group_idx < aggr.groups.size(); group_idx++) {
 			if (encoded_group[group_idx]) {
 				continue;
 			}
-			auto &group = *aggr.groups[group_idx];
-			if (group.GetReturnType().id() != LogicalTypeId::VARCHAR ||
-			    !StringType::GetCollation(group.GetReturnType()).empty()) {
+			GroupKeyCandidate candidate;
+			if (!find_candidate(group_idx, candidate)) {
 				continue;
 			}
-			Producer found;
-			bool found_producer;
-			if (group.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-				found_producer =
-				    group.Cast<BoundColumnRefExpression>().Depth() == 0 &&
-				    FindProducer(aggr.children[0], group.Cast<BoundColumnRefExpression>().Binding(), found);
-			} else {
-				// an expression of the columns of one relation, below joins
-				found_producer = FindExpressionProducer(aggr.children[0], group, found);
-			}
-			if (!found_producer) {
-				continue;
-			}
-			auto slot = found.slot;
-			auto binding = found.binding;
-			auto &producer = **slot;
-			idx_t producer_cardinality;
-			idx_t bytes_per_key = ESTIMATED_BYTES_PER_KEY;
-			if (producer.type == LogicalOperatorType::LOGICAL_GET) {
-				auto &get = producer.Cast<LogicalGet>();
-				if (!get.projection_ids.empty() || !get.projected_input.empty() || !get.children.empty() ||
-				    get.GetColumnIds().empty()) {
-					continue;
-				}
-				producer_cardinality = get.EstimateCardinality(optimizer.context);
-				if (!found.expression) {
-					bytes_per_key = EstimateBytesPerKey(optimizer.context, get, binding.column_index.GetIndex());
-				}
-			} else {
-				if (!IsSimpleScanChain(*producer.children[0])) {
-					continue;
-				}
-				producer_cardinality = LargestScan(optimizer.context, producer);
-			}
+			auto slot = candidate.slot;
+			auto binding = candidate.binding;
+			const auto producer_cardinality = candidate.producer_cardinality;
+			const auto bytes_per_key = candidate.bytes_per_key;
 			const bool pre_aggregated = !after_join_order && pushdown_enabled && IsPushdownCandidate(aggr, slot);
-			if (!is_worthwhile(producer_cardinality, bytes_per_key, group_idx, round == 1, pre_aggregated)) {
+			if (!is_worthwhile(producer_cardinality, bytes_per_key, 1, round == 1, pre_aggregated)) {
 				continue;
 			}
-			vector<EncodedGroup> *encoded = nullptr;
-			for (auto &scan : scans) {
-				if (scan.first == slot) {
-					encoded = &scan.second;
-				}
-			}
-			if (!encoded) {
-				scans.emplace_back(slot, vector<EncodedGroup>());
-				encoded = &scans.back().second;
-			}
-			if (found.expression) {
-				// the id has to be handed on by every projection between the relation and the aggregate
-				found.passing.clear();
-				CollectProjectionsToSlot(aggr.children[0], slot, found.passing);
-			}
+			auto &encoded = scan_of_slot(slot);
 			encoded_group[group_idx] = true;
 			budget->planned_bytes += Scaled(producer_cardinality, dim_scale) * bytes_per_key;
 			auto dictionary = make_shared_ptr<GroupKeyDictionary>(BufferAllocator::Get(optimizer.context), budget);
 			GroupKeyDictionaryRegistry::Register(optimizer.context, *dictionary, dictionary);
-			encoded->push_back(EncodedGroup {group_idx, binding.column_index, std::move(dictionary),
-			                                 std::move(found.passing), std::move(found.expression)});
+			encoded.push_back(EncodedGroup {group_idx, binding.column_index, std::move(dictionary),
+			                                std::move(candidate.passing), std::move(candidate.expression)});
 		}
 	}
 	if (scans.empty()) {
@@ -1023,63 +1332,115 @@ bool GroupKeyEncoding::TryEncode(unique_ptr<LogicalOperator> &op) {
 	const auto old_bindings = aggr.GetColumnBindings();
 	vector<shared_ptr<GroupKeyDictionary>> group_dictionaries(aggr.groups.size());
 
-	// the group refers to the interned column, and to the columns the passing projections hand it on in
-	auto point_group_to = [&](EncodedGroup &encoded, ColumnBinding binding) {
-		for (idx_t i = encoded.passing.size(); i > 0; i--) {
-			auto &passing = *encoded.passing[i - 1];
+	// the id is handed on by the passing projections, from the one that is closest to the scan upwards
+	auto pass_on = [&](const vector<LogicalProjection *> &passing_projections, ColumnBinding binding) {
+		for (idx_t i = passing_projections.size(); i > 0; i--) {
+			auto &passing = *passing_projections[i - 1];
 			const ColumnBinding passed(passing.table_index, ProjectionIndex(passing.expressions.size()));
 			passing.expressions.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, binding));
 			binding = passed;
 		}
+		return binding;
+	};
+	// the group refers to the interned column, and to the columns the passing projections hand it on in
+	auto point_group_to = [&](EncodedGroup &encoded, ColumnBinding binding) {
+		binding = pass_on(encoded.passing, binding);
 		aggr.groups[encoded.group_idx] = make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, binding);
 		group_dictionaries[encoded.group_idx] = encoded.dictionary;
+	};
+	auto find_tuple = [&](const shared_ptr<GroupKeyDictionary> &dictionary) -> EncodedTuple & {
+		for (auto &tuple : tuples) {
+			if (tuple.dictionary == dictionary) {
+				return tuple;
+			}
+		}
+		throw InternalException("Tuple of the group key encoding not found");
 	};
 
 	for (auto &scan : scans) {
 		auto &slot = *scan.first;
-		if (slot->type == LogicalOperatorType::LOGICAL_PROJECTION) {
-			// append the interned columns to the existing projection
-			auto &projection = slot->Cast<LogicalProjection>();
-			for (auto &encoded : scan.second) {
-				auto input = encoded.expression ? std::move(encoded.expression)
-				                                : projection.expressions[encoded.column.GetIndex()]->Copy();
-				const ColumnBinding interned(projection.table_index, ProjectionIndex(projection.expressions.size()));
-				projection.expressions.push_back(CreateInternExpression(encoded.dictionary, std::move(input)));
-				point_group_to(encoded, interned);
+		const bool is_projection = slot->type == LogicalOperatorType::LOGICAL_PROJECTION;
+		// the table index and the columns that the interning reads
+		TableIndex input_index;
+		TableIndex old_index;
+		vector<LogicalType> get_types;
+		vector<unique_ptr<Expression>> expressions;
+		if (is_projection) {
+			input_index = slot->Cast<LogicalProjection>().table_index;
+			old_index = input_index;
+		} else {
+			auto &get = slot->Cast<LogicalGet>();
+			get.ResolveOperatorTypes();
+			get_types = get.types;
+			const auto get_bindings = get.GetColumnBindings();
+			old_index = get.table_index;
+			input_index = optimizer.binder.GenerateTableIndex();
+			// the projection takes over the table index of the scan, so that all references to the scan stay valid
+			for (idx_t i = 0; i < get_bindings.size(); i++) {
+				expressions.push_back(make_uniq<BoundColumnRefExpression>(
+				    get_types[i], ColumnBinding(input_index, get_bindings[i].column_index)));
 			}
+		}
+		// the expression that a group interns
+		auto make_input = [&](EncodedGroup &encoded) -> unique_ptr<Expression> {
+			if (is_projection) {
+				return encoded.expression
+				           ? std::move(encoded.expression)
+				           : slot->Cast<LogicalProjection>().expressions[encoded.column.GetIndex()]->Copy();
+			}
+			if (encoded.expression) {
+				// the expression refers to the scan by its old table index
+				return ExpressionIterator::PreorderReplace<BoundColumnRefExpression>(
+				    std::move(encoded.expression), [&](const BoundColumnRefExpression &ref) -> unique_ptr<Expression> {
+					    return ref.WithBinding(ColumnBinding(input_index, ref.Binding().column_index));
+				    });
+			}
+			const auto column = encoded.column.GetIndex();
+			return make_uniq<BoundColumnRefExpression>(get_types[column],
+			                                           ColumnBinding(input_index, ProjectionIndex(column)));
+		};
+		vector<unique_ptr<Expression>> &target =
+		    is_projection ? slot->Cast<LogicalProjection>().expressions : expressions;
+		for (auto &encoded : scan.second) {
+			if (encoded.dictionary->width > 1) {
+				// all the strings of a tuple are interned by one expression, where the last one is met
+				auto &tuple = find_tuple(encoded.dictionary);
+				bool last = true;
+				for (auto &other : scan.second) {
+					if (other.dictionary == encoded.dictionary && other.component > encoded.component) {
+						last = false;
+					}
+				}
+				if (!last) {
+					continue;
+				}
+				vector<EncodedGroup *> parts(encoded.dictionary->width, nullptr);
+				for (auto &other : scan.second) {
+					if (other.dictionary == encoded.dictionary) {
+						parts[other.component] = &other;
+					}
+				}
+				vector<unique_ptr<Expression>> arguments;
+				for (auto part : parts) {
+					arguments.push_back(make_input(*part));
+				}
+				const ColumnBinding interned(old_index, ProjectionIndex(target.size()));
+				target.push_back(CreateInternExpression(encoded.dictionary, std::move(arguments)));
+				// every projection between the relation and the aggregate hands the id on
+				vector<LogicalProjection *> passing_projections;
+				CollectProjectionsToSlot(aggr.children[0], scan.first, passing_projections);
+				tuple.binding = pass_on(passing_projections, interned);
+				continue;
+			}
+			const ColumnBinding interned(old_index, ProjectionIndex(target.size()));
+			target.push_back(CreateInternExpression(encoded.dictionary, make_input(encoded)));
+			point_group_to(encoded, interned);
+		}
+		if (is_projection) {
 			continue;
 		}
 		auto &get = slot->Cast<LogicalGet>();
-		get.ResolveOperatorTypes();
-		const auto get_types = get.types;
-		const auto get_bindings = get.GetColumnBindings();
-		const auto old_index = get.table_index;
-		const auto scan_index = optimizer.binder.GenerateTableIndex();
-
-		// the projection takes over the table index of the scan, so that all references to the scan stay valid
-		vector<unique_ptr<Expression>> expressions;
-		for (idx_t i = 0; i < get_bindings.size(); i++) {
-			expressions.push_back(make_uniq<BoundColumnRefExpression>(
-			    get_types[i], ColumnBinding(scan_index, get_bindings[i].column_index)));
-		}
-		for (auto &encoded : scan.second) {
-			unique_ptr<Expression> input;
-			if (encoded.expression) {
-				// the expression refers to the scan by its old table index
-				input = ExpressionIterator::PreorderReplace<BoundColumnRefExpression>(
-				    std::move(encoded.expression), [&](const BoundColumnRefExpression &ref) -> unique_ptr<Expression> {
-					    return ref.WithBinding(ColumnBinding(scan_index, ref.Binding().column_index));
-				    });
-			} else {
-				const auto column = encoded.column.GetIndex();
-				input = make_uniq<BoundColumnRefExpression>(get_types[column],
-				                                            ColumnBinding(scan_index, ProjectionIndex(column)));
-			}
-			const ColumnBinding interned(old_index, ProjectionIndex(expressions.size()));
-			expressions.push_back(CreateInternExpression(encoded.dictionary, std::move(input)));
-			point_group_to(encoded, interned);
-		}
-		get.table_index = scan_index;
+		get.table_index = input_index;
 		auto projection = make_uniq<LogicalProjection>(old_index, std::move(expressions));
 		if (get.has_estimated_cardinality) {
 			projection->SetEstimatedCardinality(get.estimated_cardinality);
@@ -1087,16 +1448,67 @@ bool GroupKeyEncoding::TryEncode(unique_ptr<LogicalOperator> &op) {
 		projection->children.push_back(std::move(slot));
 		slot = std::move(projection);
 	}
+	// a tuple is one group of the aggregate, in the place of its first string
+	vector<idx_t> new_position(aggr.groups.size(), 0);
+	vector<optional_ptr<EncodedTuple>> group_tuple(aggr.groups.size());
+	vector<idx_t> group_component(aggr.groups.size(), 0);
+	if (!tuples.empty()) {
+		vector<unique_ptr<Expression>> new_groups;
+		for (auto &tuple : tuples) {
+			for (idx_t component = 0; component < tuple.members.size(); component++) {
+				group_tuple[tuple.members[component]] = &tuple;
+				group_component[tuple.members[component]] = component;
+			}
+		}
+		for (idx_t i = 0; i < aggr.groups.size(); i++) {
+			if (group_tuple[i]) {
+				auto &tuple = *group_tuple[i];
+				if (tuple.members[0] == i) {
+					new_position[i] = new_groups.size();
+					new_groups.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, tuple.binding));
+				} else {
+					new_position[i] = new_position[tuple.members[0]];
+				}
+			} else {
+				new_position[i] = new_groups.size();
+				new_groups.push_back(std::move(aggr.groups[i]));
+			}
+		}
+		aggr.groups = std::move(new_groups);
+		if (!aggr.grouping_sets.empty()) {
+			GroupingSet set;
+			for (idx_t i = 0; i < aggr.groups.size(); i++) {
+				set.insert(ProjectionIndex(i));
+			}
+			aggr.grouping_sets.clear();
+			aggr.grouping_sets.push_back(std::move(set));
+		}
+	} else {
+		for (idx_t i = 0; i < aggr.groups.size(); i++) {
+			new_position[i] = i;
+		}
+	}
 	aggr.group_stats.clear();
 
 	// look the strings up again right above the aggregate
 	const auto output_index = optimizer.binder.GenerateTableIndex();
 	vector<unique_ptr<Expression>> output_expressions;
 	for (idx_t i = 0; i < old_bindings.size(); i++) {
-		if (i < group_dictionaries.size() && group_dictionaries[i]) {
-			output_expressions.push_back(CreateResolveExpression(
-			    group_dictionaries[i], make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, old_bindings[i]),
-			    old_types[i]));
+		if (i < group_dictionaries.size()) {
+			// the groups come first, and a tuple takes the place of its first string
+			const ColumnBinding group_binding(aggr.group_index, ProjectionIndex(new_position[i]));
+			if (group_tuple[i]) {
+				output_expressions.push_back(
+				    CreateResolveExpression(group_tuple[i]->dictionary,
+				                            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, group_binding),
+				                            old_types[i], group_component[i]));
+			} else if (group_dictionaries[i]) {
+				output_expressions.push_back(CreateResolveExpression(
+				    group_dictionaries[i], make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, group_binding),
+				    old_types[i]));
+			} else {
+				output_expressions.push_back(make_uniq<BoundColumnRefExpression>(old_types[i], group_binding));
+			}
 		} else {
 			output_expressions.push_back(make_uniq<BoundColumnRefExpression>(old_types[i], old_bindings[i]));
 		}
@@ -1129,13 +1541,13 @@ bool GroupKeyEncoding::TryPullUpResolve(unique_ptr<LogicalOperator> &op) {
 	auto &lookup = op->children[0]->Cast<LogicalProjection>();
 	// the lookup projection only renames columns and looks strings up
 	column_binding_map_t<ColumnBinding> resolved; // output of the lookup -> the id it is looked up from
-	column_binding_map_t<shared_ptr<GroupKeyDictionary>> dictionaries;
+	column_binding_map_t<ResolveInfo> dictionaries;
 	column_binding_map_t<ColumnBinding> passed; // other output of the lookup -> its input
 	for (idx_t i = 0; i < lookup.expressions.size(); i++) {
 		const ColumnBinding output(lookup.table_index, ProjectionIndex(i));
 		auto &expr = *lookup.expressions[i];
 		auto dictionary = GetResolveDictionary(expr);
-		if (dictionary) {
+		if (dictionary.dictionary) {
 			auto input =
 			    expr.Cast<BoundFunctionExpression>().GetChildren()[0]->Cast<BoundColumnRefExpression>().Binding();
 			resolved[output] = input;
@@ -1159,7 +1571,7 @@ bool GroupKeyEncoding::TryPullUpResolve(unique_ptr<LogicalOperator> &op) {
 	}
 
 	// the output columns of this operator that hold an id instead of a string
-	vector<pair<idx_t, shared_ptr<GroupKeyDictionary>>> resolved_outputs;
+	vector<pair<idx_t, ResolveInfo>> resolved_outputs;
 	switch (op->type) {
 	case LogicalOperatorType::LOGICAL_FILTER: {
 		for (auto &expr : op->expressions) {
@@ -1174,12 +1586,15 @@ bool GroupKeyEncoding::TryPullUpResolve(unique_ptr<LogicalOperator> &op) {
 			if (expr->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
 				return false;
 			}
-			// a string may only be used as a partition (the ids partition identically)
+			// a string may only be used as a partition (the ids partition identically). This does not hold for one
+			// string of a tuple: the ids tell tuples apart that agree in that string
 			idx_t partition_references = 0;
 			for (auto &partition : expr->Cast<BoundWindowExpression>().Partitions()) {
-				if (partition->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
-				    resolved.find(partition->Cast<BoundColumnRefExpression>().Binding()) != resolved.end()) {
-					partition_references++;
+				if (partition->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+					auto entry = dictionaries.find(partition->Cast<BoundColumnRefExpression>().Binding());
+					if (entry != dictionaries.end() && entry->second.dictionary->width == 1) {
+						partition_references++;
+					}
 				}
 			}
 			if (CountReferences(*expr, resolved) != partition_references) {
@@ -1244,15 +1659,16 @@ bool GroupKeyEncoding::TryPullUpResolve(unique_ptr<LogicalOperator> &op) {
 	vector<unique_ptr<Expression>> expressions;
 	for (idx_t i = 0; i < old_types.size(); i++) {
 		const ColumnBinding binding(new_index, ProjectionIndex(i));
-		shared_ptr<GroupKeyDictionary> dictionary;
+		ResolveInfo dictionary;
 		for (auto &entry : resolved_outputs) {
 			if (entry.first == i) {
 				dictionary = entry.second;
 			}
 		}
-		if (dictionary) {
+		if (dictionary.dictionary) {
 			expressions.push_back(CreateResolveExpression(
-			    dictionary, make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, binding), old_types[i]));
+			    dictionary.dictionary, make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, binding), old_types[i],
+			    dictionary.component));
 		} else {
 			expressions.push_back(make_uniq<BoundColumnRefExpression>(old_types[i], binding));
 		}

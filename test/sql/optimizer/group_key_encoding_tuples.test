@@ -1,0 +1,170 @@
+# name: test/sql/optimizer/group_key_encoding_tuples.test
+# description: Test interning the strings of one relation that are group keys together as one tuple
+# group: [optimizer]
+
+# duplicated keys on purpose: the id is not unique (sk 1 and 2 are the same customer twice, sk 3 shares the id but not the
+# last name), and NULLs and empty strings appear in every column of the key
+statement ok
+CREATE TABLE cust(sk INTEGER, id VARCHAR, first_name VARCHAR, last_name VARCHAR, email VARCHAR);
+
+statement ok
+INSERT INTO cust VALUES
+	(1, 'A', 'x', 'y', 'e1'),
+	(2, 'A', 'x', 'y', 'e1'),
+	(3, 'A', 'x', 'z', 'e1'),
+	(4, 'B', NULL, 'y', 'e2'),
+	(5, 'B', NULL, 'y', 'e2'),
+	(6, 'B', '', 'y', 'e2'),
+	(7, NULL, NULL, NULL, NULL),
+	(8, NULL, NULL, NULL, NULL),
+	(9, 'B', NULL, NULL, 'e2'),
+	(10, 'C', 'x', 'y', NULL);
+
+statement ok
+CREATE TABLE fact AS SELECT (i % 10) + 1 AS sk, 1998 + (i % 3) AS yr, i AS v FROM range(5000) t(i);
+
+# the cost model leaves a relation this small alone
+query II
+EXPLAIN SELECT id, first_name, last_name, email, yr, sum(v) FROM fact JOIN cust USING (sk) GROUP BY ALL
+----
+physical_plan	<!REGEX>:.*__internal_group_key_intern.*
+
+statement ok
+SET debug_force_group_key_encoding = true;
+
+# one id for the four strings of the relation, and the strings are looked up again above the aggregate
+query II
+EXPLAIN SELECT id, first_name, last_name, email, yr, sum(v) FROM fact JOIN cust USING (sk) GROUP BY ALL
+----
+physical_plan	<REGEX>:.*__internal_group_key_intern\(#[0-9], #[0-9], #[0-9], #[0-9]\).*
+
+query IIIIII
+SELECT id, first_name, last_name, email, yr, sum(v) FROM fact JOIN cust USING (sk) GROUP BY ALL ORDER BY ALL
+----
+A	x	y	e1	1998	830166
+A	x	y	e1	1999	833497
+A	x	y	e1	2000	831837
+A	x	z	e1	1998	417834
+A	x	z	e1	1999	414502
+A	x	z	e1	2000	416164
+B	(empty)	y	e2	1998	418335
+B	(empty)	y	e2	1999	415000
+B	(empty)	y	e2	2000	416665
+B	NULL	y	e2	1998	831165
+B	NULL	y	e2	1999	834499
+B	NULL	y	e2	2000	832836
+B	NULL	NULL	e2	1998	418836
+B	NULL	NULL	e2	1999	415498
+B	NULL	NULL	e2	2000	417166
+C	x	y	NULL	1998	417333
+C	x	y	NULL	1999	419003
+C	x	y	NULL	2000	415664
+NULL	NULL	NULL	NULL	1998	832164
+NULL	NULL	NULL	NULL	1999	835501
+NULL	NULL	NULL	NULL	2000	833835
+
+# only some of the strings are read above the aggregate, and a string may be read twice
+query III
+SELECT id, id || '!', count(*) FROM (
+	SELECT id, first_name, last_name, sum(v) s FROM fact JOIN cust USING (sk) GROUP BY id, first_name, last_name
+) GROUP BY ALL ORDER BY ALL
+----
+A	A!	2
+B	B!	3
+C	C!	1
+NULL	NULL	1
+
+# a window that partitions by one string of the tuple must see the strings, not the tuple ids: the ids of the tuples
+# (B, NULL, y) and (B, NULL, NULL) differ, and the partition is by id only
+query IIII
+SELECT id, first_name, last_name, rk FROM (
+	SELECT id, first_name, last_name, rank() OVER (PARTITION BY id ORDER BY s DESC) rk
+	FROM (SELECT id, first_name, last_name, sum(v) s FROM fact JOIN cust USING (sk) GROUP BY id, first_name, last_name)
+) WHERE rk <= 2 ORDER BY ALL
+----
+A	x	y	1
+A	x	z	2
+B	NULL	y	1
+B	NULL	NULL	2
+C	x	y	1
+NULL	NULL	NULL	1
+
+# the strings of the tuple that are read by a join above the aggregate
+query IIIII
+SELECT a.id, a.first_name, a.last_name, a.s, b.s FROM
+	(SELECT id, first_name, last_name, sum(v) s FROM fact JOIN cust USING (sk) GROUP BY id, first_name, last_name) a
+	JOIN
+	(SELECT id, last_name, sum(v) s FROM fact JOIN cust USING (sk) GROUP BY id, last_name) b
+	ON a.id = b.id AND a.last_name = b.last_name
+ORDER BY ALL
+----
+A	x	y	2495500	2495500
+A	x	z	1248500	1248500
+B	(empty)	y	1250000	3748500
+B	NULL	y	2498500	3748500
+C	x	y	1252000	1252000
+
+# an outer join fills the strings with NULLs: those rows group with the customers whose strings are all NULL
+statement ok
+CREATE TABLE fact_outer AS SELECT * FROM fact UNION ALL SELECT 11 + (i % 2), 1998, i FROM range(300) t(i);
+
+query II
+EXPLAIN SELECT id, first_name, last_name, email, count(*), sum(v) FROM fact_outer LEFT JOIN cust USING (sk) GROUP BY ALL
+----
+physical_plan	<REGEX>:.*__internal_group_key_intern\(#[0-9], #[0-9], #[0-9], #[0-9]\).*
+
+query IIIIII
+SELECT id, first_name, last_name, email, count(*), sum(v) FROM fact_outer LEFT JOIN cust USING (sk) GROUP BY ALL ORDER BY ALL
+----
+A	x	y	e1	1000	2495500
+A	x	z	e1	500	1248500
+B	(empty)	y	e2	500	1250000
+B	NULL	y	e2	1000	2498500
+B	NULL	NULL	e2	500	1251500
+C	x	y	NULL	500	1252000
+NULL	NULL	NULL	NULL	1300	2546350
+
+# the result is the same without the encoding
+statement ok
+CREATE TABLE encoded AS SELECT id, first_name, last_name, email, yr, sum(v) s, count(*) c FROM fact JOIN cust USING (sk) GROUP BY ALL;
+
+statement ok
+SET disabled_optimizers = 'group_key_encoding';
+
+statement ok
+CREATE TABLE plain AS SELECT id, first_name, last_name, email, yr, sum(v) s, count(*) c FROM fact JOIN cust USING (sk) GROUP BY ALL;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM encoded EXCEPT ALL SELECT * FROM plain) UNION ALL (SELECT * FROM plain EXCEPT ALL SELECT * FROM encoded))
+----
+0
+
+query I
+SELECT count(*) FROM encoded
+----
+21
+
+statement ok
+RESET disabled_optimizers;
+
+# a key with a collation is read as it is, and stays out of the tuple
+query II
+EXPLAIN SELECT id COLLATE NOCASE, first_name, last_name, email, sum(v) FROM fact JOIN cust USING (sk) GROUP BY ALL
+----
+physical_plan	<REGEX>:.*__internal_group_key_intern\(#[0-9], #[0-9], #[0-9]\).*
+
+# the strings of two relations are not interned together
+statement ok
+CREATE TABLE sales(sk INTEGER, store_id VARCHAR, store_name VARCHAR);
+
+statement ok
+INSERT INTO sales SELECT i, 'S' || (i % 3), 'name' || (i % 3) FROM range(1, 11) t(i);
+
+query IIIIIII
+SELECT id, first_name, store_id, store_name, count(*), sum(v), min(yr) FROM fact JOIN cust USING (sk) JOIN sales USING (sk)
+GROUP BY ALL ORDER BY ALL LIMIT 4
+----
+A	x	S0	name0	500	1248500	1998
+A	x	S1	name1	500	1247500	1998
+A	x	S2	name2	500	1248000	1998
+B	(empty)	S0	name0	500	1250000	1998
