@@ -1187,7 +1187,7 @@ TEST_CASE("Core extension downloads use managed HTTP transports", "[http_transpo
 		CHECK(second->state->live == 1);
 	}
 
-	SECTION("returned failures retry and exceptions or null responses are terminal") {
+	SECTION("returned failures retry, an HTTP status keeps the client, and exceptions or null responses are terminal") {
 		auto provider = make_shared_ptr<MockHTTPUtil>(HTTPTransportReusePolicy::SHARED);
 		provider->state->response_body = extension_body;
 		provider->state->retries = 1;
@@ -1222,9 +1222,10 @@ TEST_CASE("Core extension downloads use managed HTTP transports", "[http_transpo
 		provider->state->response_sequence = {MockResponseMode::RETRYABLE_HTTP_ERROR, MockResponseMode::SUCCESS};
 		REQUIRE(ExtensionHelper::InstallExtension(*connection.context, extension_url, options));
 		CHECK(provider->state->response_attempt == 2);
-		CHECK(provider->state->created == 4);
-		CHECK(provider->state->destroyed == 3);
-		CHECK(provider->state->bypass_initializations == 4);
+		// The server answered, so the retry sends on the same connection.
+		CHECK(provider->state->created == 3);
+		CHECK(provider->state->destroyed == 2);
+		CHECK(provider->state->bypass_initializations == 3);
 		CHECK(provider->state->high_water == 1);
 
 		provider->state->response_attempt = 0;
@@ -1234,8 +1235,8 @@ TEST_CASE("Core extension downloads use managed HTTP transports", "[http_transpo
 		    [&]() { ExtensionHelper::InstallExtension(*connection.context, extension_url, options); });
 		CHECK(StringUtil::Contains(null_retry_error, "HTTP provider returned a null client during retry"));
 		CHECK(provider->state->response_attempt == 1);
-		CHECK(provider->state->created == 4);
-		CHECK(provider->state->destroyed == 4);
+		CHECK(provider->state->created == 3);
+		CHECK(provider->state->destroyed == 3);
 		CHECK(provider->state->live == 0);
 
 		provider->state->response_attempt = 0;

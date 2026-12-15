@@ -317,9 +317,21 @@ unique_ptr<HTTPResponse> HTTPUtil::SendRequest(BaseRequest &request, unique_ptr<
 	}
 
 	auto retry_cache_policy = initial_cache_policy;
+	// Whether the last attempt received a complete HTTP response. A bad status leaves the connection healthy, so the
+	// retry can send on it instead of paying for a new TCP and TLS handshake.
+	bool connection_usable = false;
 	return RunRequestWithRetry(
-	    [&]() { return SendRequestOnce(request, *client, initial_cache_policy, retry_cache_policy); }, request,
 	    [&]() {
+		    connection_usable = false;
+		    auto response = SendRequestOnce(request, *client, initial_cache_policy, retry_cache_policy);
+		    connection_usable = response && !response->HasRequestError();
+		    return response;
+	    },
+	    request,
+	    [&]() {
+		    if (connection_usable && client) {
+			    return;
+		    }
 		    client.reset();
 		    client = InitializeClientWithPolicy(request, retry_cache_policy);
 		    if (!client) {
