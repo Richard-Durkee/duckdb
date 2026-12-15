@@ -1,0 +1,19 @@
+# name: benchmark/micro/join/left_join_key_transfer.benchmark
+# description: LEFT join of a filtered fact table with a large table on the key of a selective dimension
+# group: [join]
+
+name Left Join Key Transfer
+group join
+
+load
+CREATE TABLE dim AS SELECT i AS k, i % 20 AS cat FROM range(2000) t(i);
+CREATE TABLE fact AS SELECT i AS id, (i * 7) % 2000 AS k FROM range(5000000) t(i);
+CREATE TABLE ret AS SELECT i AS rid, (i * 13) % 2000 AS k, i % 5 AS qty FROM range(600000) t(i);
+
+run
+SELECT count(*), count(r.rid)
+FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5
+WHERE d.cat = 0;
+
+result II
+75000000	75000000

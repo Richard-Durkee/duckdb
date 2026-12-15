@@ -60,6 +60,7 @@ add_library_unity(
   partition_filter_statistics.cpp
   partitioned_execution.cpp
   join_elimination.cpp
+  outer_join_key_transfer.cpp
   join_to_semi_join.cpp
   join_build_properties.cpp
   recursive_join_planning.cpp

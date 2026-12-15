@@ -9,14 +9,23 @@
 #pragma once
 
 #include "duckdb/common/insertion_order_preserving_map.hpp"
+#include "duckdb/common/optional.hpp"
 #include "duckdb/planner/bound_parameter_map.hpp"
+#include "duckdb/optimizer/relation_statistics/cardinality_value.hpp"
 #include "duckdb/planner/column_binding.hpp"
 
 namespace duckdb {
 
+class ClientContext;
 class LogicalOperator;
 class LogicalCTERef;
 class Optimizer;
+
+//! The rows of the scan at the bottom of a chain of filters and projections, before any of its filters
+optional<idx_t> GetJoinFilterSourceScanRows(ClientContext &context, LogicalOperator &op);
+//! Whether a copy of this source is cheap enough to be the build side of a semi join that restricts the target input:
+//! the scan, before its filters, must not produce more rows than the target
+bool CanAffordJoinFilterSource(ClientContext &context, LogicalOperator &op, CardinalityValue target_cardinality);
 
 class CTEJoinFilterPusher {
 public:

@@ -16,20 +16,28 @@
 
 namespace duckdb {
 
-static bool CanAffordCTEJoinSource(ClientContext &context, LogicalOperator &op, CardinalityValue target_cardinality) {
+optional<idx_t> GetJoinFilterSourceScanRows(ClientContext &context, LogicalOperator &op) {
 	if (op.type == LogicalOperatorType::LOGICAL_FILTER || op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
-		return op.children.size() == 1 && CanAffordCTEJoinSource(context, *op.children[0], target_cardinality);
+		return op.children.size() == 1 ? GetJoinFilterSourceScanRows(context, *op.children[0]) : optional<idx_t>();
 	}
 	if (op.type != LogicalOperatorType::LOGICAL_GET || !op.children.empty()) {
-		return false;
+		return optional<idx_t>();
 	}
 	auto &get = op.Cast<LogicalGet>();
 	if (!get.function.cardinality || !get.bind_data) {
-		return false;
+		return optional<idx_t>();
 	}
-	// Bound the copied scan before filters; its output cardinality only bounds the hash build.
 	auto stats = get.function.cardinality(context, get.bind_data.get());
-	return stats && stats->has_estimated_cardinality && stats->estimated_cardinality <= target_cardinality;
+	if (!stats || !stats->has_estimated_cardinality) {
+		return optional<idx_t>();
+	}
+	return stats->estimated_cardinality;
+}
+
+bool CanAffordJoinFilterSource(ClientContext &context, LogicalOperator &op, CardinalityValue target_cardinality) {
+	// Bound the copied scan before filters; its output cardinality only bounds the hash build.
+	auto scan_rows = GetJoinFilterSourceScanRows(context, op);
+	return scan_rows && *scan_rows <= target_cardinality;
 }
 
 CTEJoinFilterPusher::CTEJoinFilterPusher(Optimizer &optimizer) : optimizer(optimizer) {
@@ -128,7 +136,7 @@ void CTEJoinFilterPusher::Optimize(LogicalOperator &op) {
 			if (filter.source_parent) {
 				// A copyable source subtree only reads base tables, so it is valid in any CTE definition.
 				auto &source = *filter.source_parent->children[filter.source_child];
-				if (!CanAffordCTEJoinSource(optimizer.context, source, target_stats->cardinality)) {
+				if (!CanAffordJoinFilterSource(optimizer.context, source, target_stats->cardinality)) {
 					continue;
 				}
 				source_stats = extractor.Extract(source);

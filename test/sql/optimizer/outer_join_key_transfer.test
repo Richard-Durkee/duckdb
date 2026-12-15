@@ -1,0 +1,471 @@
+# name: test/sql/optimizer/outer_join_key_transfer.test
+# description: The nullable side of a LEFT join is restricted by the keys its preserved side is joined with
+# group: [optimizer]
+
+statement ok
+CREATE TABLE dim AS SELECT i AS k, i % 20 AS cat FROM range(2000) t(i);
+
+# the key 20 occurs twice among the rows with cat = 0 (key 5 twice overall) and one key is NULL: the semi join must not repeat or lose rows of the nullable side
+statement ok
+INSERT INTO dim VALUES (5, 0), (20, 0), (NULL, 0);
+
+statement ok
+CREATE TABLE fact AS SELECT i AS id, CASE WHEN i % 997 = 0 THEN NULL ELSE (i * 7) % 2000 END AS k FROM range(500000) t(i);
+
+statement ok
+CREATE TABLE ret AS SELECT i AS rid, CASE WHEN i % 1000 = 0 THEN NULL ELSE (i * 13) % 2000 END AS k, i % 5 AS qty FROM range(60000) t(i);
+
+statement ok
+CREATE TABLE small_ret AS SELECT i AS rid, (i * 13) % 2000 AS k, i % 5 AS qty FROM range(1000) t(i);
+
+statement ok
+SET explain_output='optimized_only';
+
+# the dimension keeps a twentieth of the keys, the returns table is large: it is restricted by the same keys
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.qty
+FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5
+WHERE d.cat = 0;
+----
+logical_opt	<REGEX>:.*\.ret".*\.dim".*"Join Type":\s*"SEMI".*
+
+# the query has one LEFT join, so this only guards against the same join being rewritten twice
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.qty
+FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5
+WHERE d.cat = 0;
+----
+logical_opt	<!REGEX>:.*"Join Type":\s*"SEMI".*"Join Type":\s*"SEMI".*
+
+# the same with the preserved side on the right
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.qty
+FROM ret r RIGHT JOIN (SELECT f.* FROM fact f JOIN dim d ON f.k = d.k WHERE d.cat = 0) f ON r.k = f.k AND r.qty = f.id % 5;
+----
+logical_opt	<REGEX>:.*\.ret".*\.dim".*"Join Type":\s*"SEMI".*
+
+# the dimension reaches the key through a filter and a projection
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.qty
+FROM (SELECT * FROM fact WHERE id >= 0) f JOIN (SELECT k + 0 AS key, cat FROM dim) d ON f.k = d.key LEFT JOIN ret r ON r.k = f.k
+WHERE d.cat = 0;
+----
+logical_opt	<REGEX>:.*\.ret".*\.dim".*"Join Type":\s*"SEMI".*
+
+# the other cases keep the plan: the dimension is not filtered
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.qty
+FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5;
+----
+logical_opt	<!REGEX>:.*"Join Type":\s*"SEMI".*
+
+# the filter keeps nearly all keys
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.qty
+FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5
+WHERE d.k < 1900;
+----
+logical_opt	<!REGEX>:.*"Join Type":\s*"SEMI".*
+
+# the nullable side is small: restricting it saves nothing
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.qty
+FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN small_ret r ON r.k = f.k AND r.qty = f.id % 5
+WHERE d.cat = 0;
+----
+logical_opt	<!REGEX>:.*"Join Type":\s*"SEMI".*
+
+# the dimension is joined on the nullable side of an outer join: the preserved rows are not restricted by it
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.qty
+FROM fact f LEFT JOIN (SELECT r.* FROM ret r JOIN dim d ON r.k = d.k WHERE d.cat = 0) r ON r.k = f.k;
+----
+logical_opt	<!REGEX>:.*"Join Type":\s*"SEMI".*
+
+# the dimension is joined on another column than the one the outer join compares
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.qty
+FROM fact f JOIN dim d ON f.id = d.k LEFT JOIN ret r ON r.k = f.k
+WHERE d.cat = 0;
+----
+logical_opt	<!REGEX>:.*"Join Type":\s*"SEMI".*
+
+# an INNER join is handled by the join filters, not by an extra join
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.qty
+FROM fact f JOIN dim d ON f.k = d.k JOIN ret r ON r.k = f.k
+WHERE d.cat = 0;
+----
+logical_opt	<!REGEX>:.*"Join Type":\s*"SEMI".*
+
+# a sampled dimension keeps the plan
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.qty
+FROM fact f JOIN (SELECT * FROM dim TABLESAMPLE 50 PERCENT (system, 1)) d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5
+WHERE d.cat = 0;
+----
+logical_opt	<!REGEX>:.*"Join Type":\s*"SEMI".*
+
+# the dimension is limited: it is not a chain of filters over a scan
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.qty
+FROM fact f JOIN (SELECT * FROM dim WHERE cat = 0 LIMIT 1000) d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5;
+----
+logical_opt	<!REGEX>:.*"Join Type":\s*"SEMI".*
+
+# a dimension that is not a plain column reference of the join condition is not used
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.qty
+FROM fact f JOIN dim d ON f.k + 1 = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5
+WHERE d.cat = 0;
+----
+logical_opt	<!REGEX>:.*"Join Type":\s*"SEMI".*
+
+# a NOT IN filter on the preserved side restricts nothing the nullable side could be joined with
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.qty
+FROM fact f LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5
+WHERE f.k NOT IN (SELECT k FROM dim WHERE cat = 0 AND k IS NOT NULL);
+----
+logical_opt	<!REGEX>:.*"Join Type":\s*"SEMI".*
+
+# a residual condition on the nullable side does not change the key that is transferred
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.rid
+FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty <= f.id % 5
+WHERE d.cat = 0;
+----
+logical_opt	<REGEX>:.*\.ret".*\.dim".*"Join Type":\s*"SEMI".*
+
+# two LEFT joins onto different large tables: each of them is restricted, so the plan has exactly two SEMI joins
+statement ok
+CREATE TABLE ret2 AS SELECT * FROM ret;
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.rid, r2.rid
+FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5 LEFT JOIN ret2 r2 ON r2.k = f.k AND r2.qty = f.id % 5
+WHERE d.cat = 0;
+----
+logical_opt	<REGEX>:.*"Join Type":\s*"SEMI".*"Join Type":\s*"SEMI".*
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.rid, r2.rid
+FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5 LEFT JOIN ret2 r2 ON r2.k = f.k AND r2.qty = f.id % 5
+WHERE d.cat = 0;
+----
+logical_opt	<!REGEX>:.*"Join Type":\s*"SEMI".*"Join Type":\s*"SEMI".*"Join Type":\s*"SEMI".*
+
+# a chain of LEFT joins: the key of the first LEFT join's preserved side still comes from the dimension
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, s.rid, r.rid
+FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN small_ret s ON s.k = f.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5
+WHERE d.cat = 0;
+----
+logical_opt	<REGEX>:.*\.ret".*\.dim".*"Join Type":\s*"SEMI".*
+
+# the outer join has a second key that no dimension restricts: the first key is still transferred
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.rid
+FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.rid = f.id
+WHERE d.cat = 0;
+----
+logical_opt	<REGEX>:.*\.ret".*\.dim".*"Join Type":\s*"SEMI".*
+
+# a volatile function in the filter of the dimension: the copy would not see the same rows
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.qty
+FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5
+WHERE d.cat = 0 AND d.k + random() >= 0;
+----
+logical_opt	<!REGEX>:.*"Join Type":\s*"SEMI".*
+
+# the setting turns the rewrite off
+statement ok
+SET disabled_optimizers='outer_join_key_transfer';
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.qty
+FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5
+WHERE d.cat = 0;
+----
+logical_opt	<!REGEX>:.*"Join Type":\s*"SEMI".*
+
+# the results do not change: compute checksums with the rewrite off, and compare them with the rewrite on
+statement ok
+CREATE TABLE expected AS
+SELECT 'left' AS name, count(*) AS cnt, count(rid) AS matched, sum(hash(id, k, rid, qty) % 1000003) AS checksum
+FROM (
+	SELECT f.id, f.k, r.rid, r.qty
+	FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5
+	WHERE d.cat = 0)
+UNION ALL
+SELECT 'right', count(*), count(rid), sum(hash(id, rid, qty) % 1000003)
+FROM (
+	SELECT f.id, r.rid, r.qty
+	FROM ret r RIGHT JOIN (SELECT f.* FROM fact f JOIN dim d ON f.k = d.k WHERE d.cat = 0) f ON r.k = f.k AND r.qty = f.id % 5)
+UNION ALL
+SELECT 'residual', count(*), count(rid), sum(hash(id, rid) % 1000003)
+FROM (
+	SELECT f.id, r.rid
+	FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty <= f.id % 5
+	WHERE d.cat = 0);
+
+statement ok
+RESET disabled_optimizers;
+
+query I
+SELECT count(*) FROM (
+	SELECT 'left' AS name, count(*) AS cnt, count(rid) AS matched, sum(hash(id, k, rid, qty) % 1000003) AS checksum
+	FROM (
+		SELECT f.id, f.k, r.rid, r.qty
+		FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5
+		WHERE d.cat = 0)
+	UNION ALL
+	SELECT 'right', count(*), count(rid), sum(hash(id, rid, qty) % 1000003)
+	FROM (
+		SELECT f.id, r.rid, r.qty
+		FROM ret r RIGHT JOIN (SELECT f.* FROM fact f JOIN dim d ON f.k = d.k WHERE d.cat = 0) f ON r.k = f.k AND r.qty = f.id % 5)
+	UNION ALL
+	SELECT 'residual', count(*), count(rid), sum(hash(id, rid) % 1000003)
+	FROM (
+		SELECT f.id, r.rid
+		FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty <= f.id % 5
+		WHERE d.cat = 0)
+	EXCEPT SELECT * FROM expected);
+----
+0
+
+# the comparison above is complete in both directions: expected has exactly the three rows
+query I
+SELECT count(DISTINCT name) FROM expected;
+----
+3
+
+# there are matched and unmatched rows to compare
+query II
+SELECT bool_and(matched > 0), bool_or(cnt > matched) FROM expected;
+----
+true	true
+
+# a parameter in the filter of the dimension: the plan is made when the statement is executed
+statement ok
+PREPARE left_by_cat AS
+SELECT 'left', count(*), count(rid), sum(hash(id, k, rid, qty) % 1000003)
+FROM (
+	SELECT f.id, f.k, r.rid, r.qty
+	FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5
+	WHERE d.cat = $1);
+
+# the rewrite is part of the plan of the executed statement
+query II
+EXPLAIN (FORMAT JSON) EXECUTE left_by_cat(0);
+----
+logical_opt	<REGEX>:.*\.ret".*\.dim".*"Join Type":\s*"SEMI".*
+
+# the expected values come from the same query with the rule disabled
+query IIII
+EXECUTE left_by_cat(0);
+----
+left	749719	749220	375105094746
+
+# a dimension key of another type (the join casts it) gives the same rows
+statement ok
+CREATE TABLE dim_big AS SELECT k::BIGINT AS k, cat FROM dim;
+
+# the cast of the key is pushed below the join, so the keys the rule sees have the same type: it fires
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.rid
+FROM fact f JOIN dim_big d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5
+WHERE d.cat = 0;
+----
+logical_opt	<REGEX>:.*\.ret".*\.dim_big".*"Join Type":\s*"SEMI".*
+
+query I
+SELECT count(*) = (SELECT cnt FROM expected WHERE name = 'left') FROM (
+	SELECT f.id, f.k, r.rid, r.qty
+	FROM fact f JOIN dim_big d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5
+	WHERE d.cat = 0);
+----
+true
+
+# a dimension that is a table function (range): IsCopyableSource refuses it, as the range scan has an in_out_function,
+# the results are compared below
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.rid
+FROM fact f JOIN (SELECT i AS k, i % 20 AS cat FROM range(2000) t(i)) d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5
+WHERE d.cat = 0;
+----
+logical_opt	<!REGEX>:.*"Join Type":\s*"SEMI".*
+
+# the results of the additional shapes do not change, with the dimension also given as a table function
+
+statement ok
+SET disabled_optimizers = 'outer_join_key_transfer';
+
+statement ok
+CREATE TABLE want_residual AS SELECT count(*), count(rid), sum(hash(id, rid) % 1000003) FROM (SELECT f.id, r.rid FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty <= f.id % 5 WHERE d.cat = 0);
+
+statement ok
+RESET disabled_optimizers;
+
+statement ok
+CREATE TABLE got_residual AS SELECT count(*), count(rid), sum(hash(id, rid) % 1000003) FROM (SELECT f.id, r.rid FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty <= f.id % 5 WHERE d.cat = 0);
+
+query I
+SELECT count(*) FROM (SELECT * FROM got_residual EXCEPT SELECT * FROM want_residual);
+----
+0
+
+query I
+SELECT count(*) FROM got_residual;
+----
+1
+
+statement ok
+SET disabled_optimizers = 'outer_join_key_transfer';
+
+statement ok
+CREATE TABLE want_chained AS SELECT count(*), count(s.rid), count(r.rid), sum(hash(f.id, s.rid, r.rid) % 1000003) FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN small_ret s ON s.k = f.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5 WHERE d.cat = 0;
+
+statement ok
+RESET disabled_optimizers;
+
+statement ok
+CREATE TABLE got_chained AS SELECT count(*), count(s.rid), count(r.rid), sum(hash(f.id, s.rid, r.rid) % 1000003) FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN small_ret s ON s.k = f.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5 WHERE d.cat = 0;
+
+query I
+SELECT count(*) FROM (SELECT * FROM got_chained EXCEPT SELECT * FROM want_chained);
+----
+0
+
+query I
+SELECT count(*) FROM got_chained;
+----
+1
+
+statement ok
+SET disabled_optimizers = 'outer_join_key_transfer';
+
+statement ok
+CREATE TABLE want_twokeys AS SELECT count(*), count(r.rid), sum(hash(f.id, r.rid) % 1000003) FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.rid = f.id WHERE d.cat = 0;
+
+statement ok
+RESET disabled_optimizers;
+
+statement ok
+CREATE TABLE got_twokeys AS SELECT count(*), count(r.rid), sum(hash(f.id, r.rid) % 1000003) FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.rid = f.id WHERE d.cat = 0;
+
+query I
+SELECT count(*) FROM (SELECT * FROM got_twokeys EXCEPT SELECT * FROM want_twokeys);
+----
+0
+
+query I
+SELECT count(*) FROM got_twokeys;
+----
+1
+
+statement ok
+SET disabled_optimizers = 'outer_join_key_transfer';
+
+statement ok
+CREATE TABLE want_volatile AS SELECT count(*), count(r.rid), sum(hash(f.id, r.rid) % 1000003) FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5 WHERE d.cat = 0 AND d.k + random() >= 0;
+
+statement ok
+RESET disabled_optimizers;
+
+statement ok
+CREATE TABLE got_volatile AS SELECT count(*), count(r.rid), sum(hash(f.id, r.rid) % 1000003) FROM fact f JOIN dim d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5 WHERE d.cat = 0 AND d.k + random() >= 0;
+
+query I
+SELECT count(*) FROM (SELECT * FROM got_volatile EXCEPT SELECT * FROM want_volatile);
+----
+0
+
+query I
+SELECT count(*) FROM got_volatile;
+----
+1
+
+statement ok
+SET disabled_optimizers = 'outer_join_key_transfer';
+
+statement ok
+CREATE TABLE want_range AS SELECT count(*), count(r.rid), sum(hash(f.id, r.rid) % 1000003) FROM fact f JOIN (SELECT i AS k, i % 20 AS cat FROM range(2000) t(i)) d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5 WHERE d.cat = 0;
+
+statement ok
+RESET disabled_optimizers;
+
+statement ok
+CREATE TABLE got_range AS SELECT count(*), count(r.rid), sum(hash(f.id, r.rid) % 1000003) FROM fact f JOIN (SELECT i AS k, i % 20 AS cat FROM range(2000) t(i)) d ON f.k = d.k LEFT JOIN ret r ON r.k = f.k AND r.qty = f.id % 5 WHERE d.cat = 0;
+
+query I
+SELECT count(*) FROM (SELECT * FROM got_range EXCEPT SELECT * FROM want_range);
+----
+0
+
+query I
+SELECT count(*) FROM got_range;
+----
+1
+
+# a dimension that restricts both keys of the outer join. The preserved side is already small (the join estimate keeps
+# only a small part of the fact table), so the semi join estimate is above MAX_BUILD_RATIO of it and the plan is kept
+statement ok
+CREATE TABLE fact2 AS SELECT *, id % 5 AS q FROM fact;
+
+statement ok
+CREATE TABLE dim2 AS SELECT i AS k, i % 5 AS q, i % 20 AS cat FROM range(2000) t(i);
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT f.id, r.rid
+FROM fact2 f JOIN dim2 d ON f.k = d.k AND f.q = d.q LEFT JOIN ret r ON r.k = f.k AND r.qty = f.q
+WHERE d.cat = 0;
+----
+logical_opt	<!REGEX>:.*"Join Type":\s*"SEMI".*
+
+statement ok
+SET disabled_optimizers = 'outer_join_key_transfer';
+
+statement ok
+CREATE TABLE want_twodim AS SELECT count(*), count(r.rid), sum(hash(f.id, r.rid) % 1000003) FROM fact2 f JOIN dim2 d ON f.k = d.k AND f.q = d.q LEFT JOIN ret r ON r.k = f.k AND r.qty = f.q WHERE d.cat = 0;
+
+statement ok
+RESET disabled_optimizers;
+
+statement ok
+CREATE TABLE got_twodim AS SELECT count(*), count(r.rid), sum(hash(f.id, r.rid) % 1000003) FROM fact2 f JOIN dim2 d ON f.k = d.k AND f.q = d.q LEFT JOIN ret r ON r.k = f.k AND r.qty = f.q WHERE d.cat = 0;
+
+query I
+SELECT count(*) FROM (SELECT * FROM got_twodim EXCEPT SELECT * FROM want_twodim);
+----
+0
+
+query I
+SELECT count(*) FROM got_twodim;
+----
+1

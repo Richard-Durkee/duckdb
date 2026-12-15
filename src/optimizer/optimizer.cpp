@@ -30,6 +30,7 @@
 #include "duckdb/optimizer/join_simplification.hpp"
 #include "duckdb/optimizer/limit_pushdown.hpp"
 #include "duckdb/optimizer/mark_join_simplifier.hpp"
+#include "duckdb/optimizer/outer_join_key_transfer.hpp"
 #include "duckdb/optimizer/regex_range_filter.hpp"
 #include "duckdb/optimizer/remove_duplicate_groups.hpp"
 #include "duckdb/optimizer/remove_redundant_distinct.hpp"
@@ -398,6 +399,12 @@ void Optimizer::RunBuiltInOptimizers() {
 	RunOptimizer(OptimizerType::JOIN_ORDER, [&]() {
 		JoinOrderOptimizer optimizer(context);
 		plan = optimizer.Optimize(std::move(plan));
+	});
+
+	// Restrict the nullable side of a LEFT join by the keys its preserved side was already joined with.
+	RunOptimizer(OptimizerType::OUTER_JOIN_KEY_TRANSFER, [&]() {
+		OuterJoinKeyTransfer outer_join_key_transfer(*this);
+		outer_join_key_transfer.Optimize(plan);
 	});
 
 	// Reuse exact aggregate payloads exposed by filtering SEMI joins.
