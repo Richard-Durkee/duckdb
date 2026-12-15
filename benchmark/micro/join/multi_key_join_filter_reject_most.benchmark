@@ -1,0 +1,16 @@
+# name: benchmark/micro/join/multi_key_join_filter_reject_most.benchmark
+# description: Join on two keys with a build side of 10% of the probe side, where the first key column covers a tenth of its range
+# group: [join]
+
+name Multi-Key Join Filter Reject Most
+group join
+
+load
+CREATE TABLE probe AS SELECT i::BIGINT AS a, (i % 7)::BIGINT AS b, i AS v FROM range(20000000) t(i);
+CREATE TABLE build AS SELECT a, b FROM probe WHERE a % 10 = 0;
+
+run
+SELECT count(*), sum(p.v) FROM probe p JOIN build x ON p.a = x.a AND p.b = x.b;
+
+result II
+2000000	19999990000000

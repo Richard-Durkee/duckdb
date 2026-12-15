@@ -188,9 +188,11 @@ private:
 	                                  JoinFilterGlobalState &gstate) const;
 
 	bool CanUseInFilter(const ClientContext &context, optional_ptr<JoinHashTable> ht, const ExpressionType &cmp) const;
-	bool CanUseBloomFilter(const JoinFilterPushdownFilter &info, const ClientContext &context,
-	                       const PhysicalComparisonJoin &op, const ExpressionType &cmp,
-	                       optional_ptr<JoinHashTable> ht = nullptr) const;
+	//! Whether a runtime filter of this type may be built. Only Bloom filters have a stricter build-to-probe limit on
+	//! several keys.
+	bool CanUseRuntimeFilter(DeferredRuntimeFilterType type, const JoinFilterPushdownFilter &info,
+	                         const ClientContext &context, const PhysicalComparisonJoin &op, const ExpressionType &cmp,
+	                         optional_ptr<JoinHashTable> ht) const;
 };
 
 } // namespace duckdb

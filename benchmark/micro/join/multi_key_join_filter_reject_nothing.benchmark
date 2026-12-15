@@ -1,0 +1,16 @@
+# name: benchmark/micro/join/multi_key_join_filter_reject_nothing.benchmark
+# description: Join on two keys with a build side of 40% of the probe side, where each key column alone covers its whole range
+# group: [join]
+
+name Multi-Key Join Filter Reject Nothing
+group join
+
+load
+CREATE TABLE probe AS SELECT (i % 4000)::BIGINT AS a, ((i // 4000) % 4000)::BIGINT AS b, i AS v FROM range(16000000) t(i);
+CREATE TABLE build AS SELECT a, b FROM probe WHERE hash(v) % 100 < 40;
+
+run
+SELECT count(*), sum(p.v) FROM probe p JOIN build x ON p.a = x.a AND p.b = x.b;
+
+result II
+6400561	51219043768478

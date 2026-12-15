@@ -43,9 +43,9 @@ WHERE b.keep;
 ----
 analyzed_plan	<REGEX>:(?s).*"Filename\(s\)": "[^"]*adaptive_minmax_probe.parquet"[^}]*},\s*"intermediate_rows": [0-9]{1,5},.*
 
-# A larger build disables Bloom/PRF so only min/max bounds can reduce scan rows.
+# A build side larger than the probe side disables Bloom/PRF so only min/max bounds can reduce scan rows.
 statement ok
-CREATE TABLE minmax_only_build AS SELECT b.* FROM minmax_build b,range(6);
+CREATE TABLE minmax_only_build AS SELECT b.* FROM minmax_build b,range(120);
 
 query II
 SELECT count(*),sum(p.n)
@@ -53,7 +53,7 @@ FROM read_parquet('{TEST_DIR}/adaptive_minmax_probe.parquet') p
 JOIN minmax_only_build b ON p.w=b.w AND p.d=b.d AND p.k=b.k
 WHERE b.keep;
 ----
-108360	595980
+2167200	11919600
 
 query II
 EXPLAIN (ANALYZE, FORMAT JSON)

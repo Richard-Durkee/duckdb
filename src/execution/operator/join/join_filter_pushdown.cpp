@@ -36,7 +36,9 @@ struct JoinFilterPushdownConfig {
 	//! If we have a build side without a filter, only build the bloom filter if the ratio/size is small enough
 	static constexpr double NON_FILTERING_RATIO_THRESHOLD = 0.1;
 	static constexpr idx_t NON_FILTERING_BUILD_SIDE_THRESHOLD = 4194304;
-	//! Max build/probe ratio at which a multi-key join builds per-key-column filters
+	//! Max build/probe ratio at which a multi-key join builds per-key-column Bloom filters.
+	//! Prefix-range filters are not subject to it, so a join on several keys only has to satisfy the ratio limit of
+	//! a join on a single key. Building their bitmap is cheap, and for integral keys it is exact.
 	static constexpr double MULTI_KEY_RATIO_THRESHOLD = 0.05;
 	//! A join is expected to stay in memory while its estimated build side is below this share of the memory budget
 	static constexpr idx_t LIKELY_IN_MEMORY_BUILD_MEMORY_FRACTION = 4;
@@ -73,7 +75,7 @@ static bool IsEqualityComparison(ExpressionType cmp) {
 //! Whether to accumulate bloom filters during Sink. Only an external join needs that: its finalize only ever
 //! materializes some partitions, so a filter built there would be incomplete, while every row passes through
 //! Sink. An in-memory join builds its filters during finalize instead, where the actual build count and the
-//! competing filter choices are known. The estimate-based checks mirror CanUseBloomFilter, which decides
+//! competing filter choices are known. The estimate-based checks mirror CanUseRuntimeFilter, which decides
 //! publication once the actual build count is known.
 static bool ShouldBuildBloomFilterInSink(ClientContext &context, const PhysicalComparisonJoin &op) {
 	if (!op.filter_pushdown || op.filter_pushdown->probe_info.empty()) {
@@ -196,9 +198,9 @@ bool JoinFilterPushdownInfo::CanUseInFilter(const ClientContext &context, option
 	       (cmp == ExpressionType::COMPARE_EQUAL || cmp == ExpressionType::COMPARE_NOT_DISTINCT_FROM);
 }
 
-bool JoinFilterPushdownInfo::CanUseBloomFilter(const JoinFilterPushdownFilter &info, const ClientContext &context,
-                                               const PhysicalComparisonJoin &op, const ExpressionType &cmp,
-                                               optional_ptr<JoinHashTable> ht) const {
+bool JoinFilterPushdownInfo::CanUseRuntimeFilter(DeferredRuntimeFilterType type, const JoinFilterPushdownFilter &info,
+                                                 const ClientContext &context, const PhysicalComparisonJoin &op,
+                                                 const ExpressionType &cmp, optional_ptr<JoinHashTable> ht) const {
 	if (!ht) {
 		return false;
 	}
@@ -227,8 +229,9 @@ bool JoinFilterPushdownInfo::CanUseBloomFilter(const JoinFilterPushdownFilter &i
 		return false;
 	}
 
-	// per-key filters only pay off when the build side is much smaller than the probe side
-	if (!ht->HasSingleEqualityKey() && build_to_probe_ratio > JoinFilterPushdownConfig::MULTI_KEY_RATIO_THRESHOLD) {
+	// per-key Bloom filters only pay off when the build side is much smaller than the probe side
+	if (type == DeferredRuntimeFilterType::BLOOM_FILTER && !ht->HasSingleEqualityKey() &&
+	    build_to_probe_ratio > JoinFilterPushdownConfig::MULTI_KEY_RATIO_THRESHOLD) {
 		return false;
 	}
 
@@ -633,7 +636,10 @@ struct JoinFilterPushdownCandidate {
 	Value min_val;
 	Value max_val;
 	bool reconstruct_expression;
+	//! Whether a Bloom filter or a prefix-range filter may be built for this key
 	bool can_emit_runtime_filter;
+	//! Whether only a prefix-range filter may be built, because the build side is too large for a Bloom filter
+	bool can_emit_prefix_range_only;
 };
 
 struct JoinFilterPushdownInfo::FilterFinalizer {
@@ -698,13 +704,23 @@ vector<JoinFilterPushdownCandidate> JoinFilterPushdownInfo::FilterFinalizer::Pre
 			auto condition_type = min_val.type();
 			auto runtime_filter_input_type =
 			    RuntimeFilterCastUtil::GetRuntimeFilterInputType(pushdown_column, condition_type);
-			const bool can_emit_runtime_filter =
+			const bool can_emit_any_filter =
 			    ht && gstate && (allow_bloom_filters || allow_prefix_range_filters) &&
 			    pushdown_column.mode == JoinFilterPushdownMode::RECONSTRUCT_EXPRESSION &&
 			    runtime_filter_input_type == ht->conditions[key_idx].GetLHS().GetReturnType() &&
-			    !Value::NotDistinctFrom(min_val, max_val) && pushdown.CanUseBloomFilter(info, context, op, cmp, ht);
+			    !Value::NotDistinctFrom(min_val, max_val);
+			const bool can_emit_runtime_filter =
+			    can_emit_any_filter &&
+			    pushdown.CanUseRuntimeFilter(DeferredRuntimeFilterType::BLOOM_FILTER, info, context, op, cmp, ht);
+			// A prefix-range filter can only replace a Bloom filter if the key type and span allow a bitmap
+			uhugeint_t span;
+			const bool can_emit_prefix_range_only =
+			    can_emit_any_filter && !can_emit_runtime_filter && allow_prefix_range_filters &&
+			    PrefixRangeFilter::SupportedType(ht->conditions[key_idx].GetLHS().GetReturnType()) &&
+			    PrefixRangeFilter::TryComputeSpan(min_val_before_cast, max_val_before_cast, span) &&
+			    pushdown.CanUseRuntimeFilter(DeferredRuntimeFilterType::PREFIX_RANGE, info, context, op, cmp, ht);
 			candidates.push_back({info, pushdown_column, std::move(min_val), std::move(max_val),
-			                      reconstruct_filter_expression, can_emit_runtime_filter});
+			                      reconstruct_filter_expression, can_emit_runtime_filter, can_emit_prefix_range_only});
 		}
 	}
 	return candidates;
@@ -720,7 +736,8 @@ idx_t JoinFilterPushdownInfo::FilterFinalizer::SetRuntimeFilterBudget(
 	idx_t runtime_filter_count = 0;
 	for (auto &candidate : candidates) {
 		const auto key_idx = pushdown.join_condition[candidate.column.join_filter_idx];
-		if (candidate.can_emit_runtime_filter && !runtime_filter_keys[key_idx]) {
+		if ((candidate.can_emit_runtime_filter || candidate.can_emit_prefix_range_only) &&
+		    !runtime_filter_keys[key_idx]) {
 			runtime_filter_keys[key_idx] = true;
 			runtime_filter_count++;
 		}
@@ -768,9 +785,10 @@ void JoinFilterPushdownInfo::FilterFinalizer::FinalizeCandidate(const JoinFilter
 	auto max_val_before_cast = final_min_max.data[filter_idx * 2 + 1].GetValue(0);
 	uhugeint_t span;
 	const auto can_compute_span = PrefixRangeFilter::TryComputeSpan(min_val_before_cast, max_val_before_cast, span);
-	const auto can_emit_prf = allow_prefix_range_filters && can_emit_runtime_filters &&
-	                          PrefixRangeFilter::SupportedType(ht->conditions[key_idx].GetLHS().GetReturnType()) &&
-	                          can_compute_span;
+	const auto can_emit_prf =
+	    allow_prefix_range_filters &&
+	    (can_emit_runtime_filters || (prefix_range_bit_budget > 0 && candidate.can_emit_prefix_range_only)) &&
+	    PrefixRangeFilter::SupportedType(ht->conditions[key_idx].GetLHS().GetReturnType()) && can_compute_span;
 
 	const auto exact_prf_bits =
 	    MinValue<idx_t>(JoinFilterPushdownConfig::SMALL_EXACT_PRF_BITS, prefix_range_bit_budget);
@@ -832,8 +850,8 @@ void JoinFilterPushdownInfo::FilterFinalizer::FinalizeCompositeFilter() {
 		return;
 	}
 	for (auto &info : pushdown.probe_info) {
-		if (!info.composite_filter ||
-		    !pushdown.CanUseBloomFilter(info, context, op, ExpressionType::COMPARE_EQUAL, ht)) {
+		if (!info.composite_filter || !pushdown.CanUseRuntimeFilter(DeferredRuntimeFilterType::BLOOM_FILTER, info,
+		                                                            context, op, ExpressionType::COMPARE_EQUAL, ht)) {
 			continue;
 		}
 		const auto budget = GetMemoryBudget(context);

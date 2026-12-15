@@ -290,7 +290,7 @@ SELECT count(*), sum(d.v) FROM dim d ANTI JOIN fact f ON d.item IS NOT DISTINCT 
 ----
 336	23628944
 
-# a build side above 5% of the probe side only gets the min/max filters, again as for a RIGHT SEMI join
+# a build side above 5% of the probe side gets no Bloom filter, again as for a RIGHT SEMI join
 query II
 EXPLAIN ANALYZE SELECT count(*), sum(d.v) FROM dim_large d ANTI JOIN fact f ON d.item = f.item AND d.ticket = f.ticket;
 ----
@@ -299,7 +299,13 @@ analyzed_plan	<REGEX>:(?s).*Join Type: RIGHT_ANTI.*Dynamic Filters:.*ticket <= .
 query II
 EXPLAIN ANALYZE SELECT count(*), sum(d.v) FROM dim_large d ANTI JOIN fact f ON d.item = f.item AND d.ticket = f.ticket;
 ----
-analyzed_plan	<!REGEX>:(?s).* IN (PRF|BF)\(.*
+analyzed_plan	<!REGEX>:(?s).* IN BF\(.*
+
+# the dense key still gets a prefix-range filter
+query II
+EXPLAIN ANALYZE SELECT count(*), sum(d.v) FROM dim_large d ANTI JOIN fact f ON d.item = f.item AND d.ticket = f.ticket;
+----
+analyzed_plan	<REGEX>:(?s).* IN PRF\(item\).*
 
 query II
 SELECT count(*), sum(d.v) FROM dim_large d ANTI JOIN fact f ON d.item = f.item AND d.ticket = f.ticket;

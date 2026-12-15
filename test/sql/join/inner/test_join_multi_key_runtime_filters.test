@@ -267,19 +267,53 @@ SELECT count(*) FROM (
 ----
 0
 
-# a build side that is not much smaller than the probe side gets only min/max filters
+# a build side above the 5% limit of the Bloom filters still gets a prefix-range filter on the dense column
 statement ok
 CREATE TABLE build_large AS SELECT item, sparse_ticket FROM probe WHERE ticket % 5 = 0;
 
 query II
 EXPLAIN ANALYZE SELECT count(*) FROM probe p JOIN build_large b ON p.item = b.item AND p.sparse_ticket = b.sparse_ticket;
 ----
-analyzed_plan	<!REGEX>:.*(BF|PRF)\(.*
+analyzed_plan	<REGEX>:.*item IN PRF\(item\).*
+
+# the sparse column gets no Bloom filter at this size
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM probe p JOIN build_large b ON p.item = b.item AND p.sparse_ticket = b.sparse_ticket;
+----
+analyzed_plan	<!REGEX>:.*BF\(.*
+
+# the filter removes probe rows: the min/max bounds alone leave about 197,000 of the 200,000 rows
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+SELECT count(*) FROM probe p JOIN build_large b ON p.item = b.item AND p.sparse_ticket = b.sparse_ticket;
+----
+analyzed_plan	<REGEX>:.*"Table": "memory.main.probe",.*item IN PRF\(item\)[^}]*},\s*"intermediate_rows": [0-9]{1,5},.*
 
 query I
 SELECT count(*) FROM probe p JOIN build_large b ON p.item = b.item AND p.sparse_ticket = b.sparse_ticket;
 ----
 40008
+
+# the same rows as without join filters
+statement ok
+SET disabled_optimizers = 'join_order,build_side_probe_side,compressed_materialization,join_filter_pushdown';
+
+statement ok
+CREATE TABLE e_large AS SELECT p.v FROM probe p JOIN build_large b ON p.item = b.item AND p.sparse_ticket = b.sparse_ticket;
+
+statement ok
+SET disabled_optimizers = 'join_order,build_side_probe_side,compressed_materialization';
+
+query I
+SELECT count(*) FROM (
+    (SELECT p.v FROM probe p JOIN build_large b ON p.item = b.item AND p.sparse_ticket = b.sparse_ticket
+     EXCEPT ALL TABLE e_large)
+    UNION ALL
+    (TABLE e_large EXCEPT ALL
+     SELECT p.v FROM probe p JOIN build_large b ON p.item = b.item AND p.sparse_ticket = b.sparse_ticket)
+);
+----
+0
 
 # just under the 5% build-to-probe limit the join still gets per-key filters
 statement ok
@@ -295,24 +329,152 @@ SELECT count(*) FROM probe p JOIN build_4pct b ON p.item = b.item AND p.sparse_t
 ----
 8004
 
-# just over the limit it keeps only min/max
+# just over the limit the Bloom filter is gone and the sparse column keeps only min/max
 statement ok
 CREATE TABLE build_7pct AS SELECT item, sparse_ticket FROM probe WHERE ticket % 14 = 0;
 
 query II
 EXPLAIN ANALYZE SELECT count(*) FROM probe p JOIN build_7pct b ON p.item = b.item AND p.sparse_ticket = b.sparse_ticket;
 ----
-analyzed_plan	<!REGEX>:.*(BF|PRF)\(.*
+analyzed_plan	<!REGEX>:.*BF\(.*
 
 query II
 EXPLAIN ANALYZE SELECT count(*) FROM probe p JOIN build_7pct b ON p.item = b.item AND p.sparse_ticket = b.sparse_ticket;
 ----
-analyzed_plan	<REGEX>:(?s).*item >= 0.*sparse_ticket >= 0.*
+analyzed_plan	<REGEX>:(?s).*item >= 0.*item IN PRF\(item\).*sparse_ticket >= 0.*
 
 query I
 SELECT count(*) FROM probe p JOIN build_7pct b ON p.item = b.item AND p.sparse_ticket = b.sparse_ticket;
 ----
 14292
+
+# a build side above the Bloom filter limit with NULL keys, outer joins and a VARCHAR key
+# the reference results are computed without join filters
+statement ok
+CREATE TABLE build_mid AS
+SELECT item, null_item, null_ticket, str_ticket FROM probe WHERE ticket % 5 = 0;
+
+statement ok
+SET disabled_optimizers = 'join_order,build_side_probe_side,compressed_materialization,join_filter_pushdown';
+
+statement ok
+CREATE TABLE em_ndf AS SELECT p.v FROM probe p JOIN build_mid b ON p.null_item IS NOT DISTINCT FROM b.null_item AND p.null_ticket IS NOT DISTINCT FROM b.null_ticket;
+
+statement ok
+CREATE TABLE em_right AS SELECT p.v, b.null_ticket FROM probe p RIGHT JOIN build_mid b ON p.null_item = b.null_item AND p.null_ticket = b.null_ticket;
+
+statement ok
+CREATE TABLE em_full AS SELECT p.v, b.null_ticket FROM probe p FULL JOIN build_mid b ON p.null_item = b.null_item AND p.null_ticket = b.null_ticket;
+
+statement ok
+CREATE TABLE em_str AS SELECT p.v FROM probe p JOIN build_mid b ON p.item = b.item AND p.str_ticket = b.str_ticket;
+
+statement ok
+SET disabled_optimizers = 'join_order,build_side_probe_side,compressed_materialization';
+
+query I
+SELECT count(*) FROM (
+    (SELECT p.v FROM probe p JOIN build_mid b ON p.null_item IS NOT DISTINCT FROM b.null_item AND p.null_ticket IS NOT DISTINCT FROM b.null_ticket EXCEPT ALL TABLE em_ndf)
+    UNION ALL
+    (TABLE em_ndf EXCEPT ALL SELECT p.v FROM probe p JOIN build_mid b ON p.null_item IS NOT DISTINCT FROM b.null_item AND p.null_ticket IS NOT DISTINCT FROM b.null_ticket)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT p.v, b.null_ticket FROM probe p RIGHT JOIN build_mid b ON p.null_item = b.null_item AND p.null_ticket = b.null_ticket EXCEPT ALL TABLE em_right)
+    UNION ALL
+    (TABLE em_right EXCEPT ALL SELECT p.v, b.null_ticket FROM probe p RIGHT JOIN build_mid b ON p.null_item = b.null_item AND p.null_ticket = b.null_ticket)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT p.v, b.null_ticket FROM probe p FULL JOIN build_mid b ON p.null_item = b.null_item AND p.null_ticket = b.null_ticket EXCEPT ALL TABLE em_full)
+    UNION ALL
+    (TABLE em_full EXCEPT ALL SELECT p.v, b.null_ticket FROM probe p FULL JOIN build_mid b ON p.null_item = b.null_item AND p.null_ticket = b.null_ticket)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT p.v FROM probe p JOIN build_mid b ON p.item = b.item AND p.str_ticket = b.str_ticket EXCEPT ALL TABLE em_str)
+    UNION ALL
+    (TABLE em_str EXCEPT ALL SELECT p.v FROM probe p JOIN build_mid b ON p.item = b.item AND p.str_ticket = b.str_ticket)
+);
+----
+0
+
+query II
+EXPLAIN ANALYZE SELECT p.v FROM probe p JOIN build_mid b ON p.null_item IS NOT DISTINCT FROM b.null_item AND p.null_ticket IS NOT DISTINCT FROM b.null_ticket;
+----
+analyzed_plan	<REGEX>:(?s).*null_item IN PRF\(null_item\).*
+
+# a VARCHAR key gets no prefix-range filter, the INTEGER key next to it does
+query II
+EXPLAIN ANALYZE SELECT p.v FROM probe p JOIN build_mid b ON p.item = b.item AND p.str_ticket = b.str_ticket;
+----
+analyzed_plan	<REGEX>:(?s).*item IN PRF\(item\).*
+
+# a forced external join returns the same rows
+statement ok
+SET debug_force_external=true;
+
+query I
+SELECT count(*) FROM (
+    (SELECT p.v FROM probe p JOIN build_mid b ON p.null_item IS NOT DISTINCT FROM b.null_item AND p.null_ticket IS NOT DISTINCT FROM b.null_ticket EXCEPT ALL TABLE em_ndf)
+    UNION ALL
+    (TABLE em_ndf EXCEPT ALL SELECT p.v FROM probe p JOIN build_mid b ON p.null_item IS NOT DISTINCT FROM b.null_item AND p.null_ticket IS NOT DISTINCT FROM b.null_ticket)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT p.v, b.null_ticket FROM probe p RIGHT JOIN build_mid b ON p.null_item = b.null_item AND p.null_ticket = b.null_ticket EXCEPT ALL TABLE em_right)
+    UNION ALL
+    (TABLE em_right EXCEPT ALL SELECT p.v, b.null_ticket FROM probe p RIGHT JOIN build_mid b ON p.null_item = b.null_item AND p.null_ticket = b.null_ticket)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT p.v, b.null_ticket FROM probe p FULL JOIN build_mid b ON p.null_item = b.null_item AND p.null_ticket = b.null_ticket EXCEPT ALL TABLE em_full)
+    UNION ALL
+    (TABLE em_full EXCEPT ALL SELECT p.v, b.null_ticket FROM probe p FULL JOIN build_mid b ON p.null_item = b.null_item AND p.null_ticket = b.null_ticket)
+);
+----
+0
+
+query I
+SELECT count(*) FROM (
+    (SELECT p.v FROM probe p JOIN build_mid b ON p.item = b.item AND p.str_ticket = b.str_ticket EXCEPT ALL TABLE em_str)
+    UNION ALL
+    (TABLE em_str EXCEPT ALL SELECT p.v FROM probe p JOIN build_mid b ON p.item = b.item AND p.str_ticket = b.str_ticket)
+);
+----
+0
+
+statement ok
+RESET debug_force_external;
+
+# a build side larger than the probe side gets only min/max filters on every column
+statement ok
+CREATE TABLE build_huge AS SELECT b.item, b.sparse_ticket FROM probe b, range(3);
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM probe p JOIN build_huge b ON p.item = b.item AND p.sparse_ticket = b.sparse_ticket;
+----
+analyzed_plan	<!REGEX>:.*(BF|PRF)\(.*
+
+query I
+SELECT count(*) FROM probe p JOIN build_huge b ON p.item = b.item AND p.sparse_ticket = b.sparse_ticket;
+----
+600000
 
 # RIGHT and FULL OUTER joins keep the build rows with NULL keys
 query II
