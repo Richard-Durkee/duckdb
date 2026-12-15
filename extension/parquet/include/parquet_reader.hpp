@@ -412,6 +412,9 @@ public:
 	mutable CachingFileSystem fs;
 	Allocator &allocator;
 	BufferManager &buffer_manager;
+	//! Shared budget for pages kept pinned between vectors. The metadata-only constructor does not set it, and readers
+	//! then leave pages evictable.
+	shared_ptr<ParquetPagePinBudget> page_pin_budget;
 	shared_ptr<ParquetFileMetadataCache> metadata;
 	ParquetOptions parquet_options;
 	unique_ptr<ParquetColumnSchema> root_schema;

@@ -1,0 +1,73 @@
+# name: test/sql/copy/parquet/parquet_page_pin_retention.test_slow
+# description: Parquet scans stay correct when page buffers stay pinned between vectors while the rest of the query spills
+# group: [parquet]
+
+require parquet
+
+require vector_size 2048
+
+# each 122880-row group holds one ~1MB page per column
+statement ok
+COPY (
+    SELECT i AS id,
+           (hash(i) >> 1)::BIGINT AS a,
+           (hash(i + 1) >> 1)::BIGINT AS b,
+           (hash(i + 2) >> 1)::BIGINT AS c,
+           (hash(i + 3) >> 1)::BIGINT AS d
+    FROM range(1000000) t(i)
+) TO '{TEST_DIR}/page_pin_retention.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 122880, COMPRESSION UNCOMPRESSED);
+
+statement ok
+CREATE TABLE expected AS
+SELECT sum(id) AS id_sum, sum(a % 1000) AS a_sum, sum(b % 1000) AS b_sum, sum(c % 1000) AS c_sum, sum(d % 1000) AS d_sum,
+       count(DISTINCT b) AS b_distinct
+FROM '{TEST_DIR}/page_pin_retention.parquet';
+
+statement ok
+SET temp_directory = '{TEST_DIR}/page_pin_retention_tmp';
+
+statement ok
+SET threads = 4;
+
+# At this limit the sort of 32MB of rows spills while four readers hold pages, so the pages compete with the spill for
+# memory. OFFSET keeps the ORDER BY from being dropped
+statement ok
+SET memory_limit = '38MB';
+
+query I
+SELECT sum(a % 1000) = (SELECT sum(a % 1000) FROM '{TEST_DIR}/page_pin_retention.parquet'
+                        WHERE a > (SELECT min(a) FROM '{TEST_DIR}/page_pin_retention.parquet'))
+   AND sum(b % 1000) = (SELECT sum(b % 1000) FROM '{TEST_DIR}/page_pin_retention.parquet'
+                        WHERE a > (SELECT min(a) FROM '{TEST_DIR}/page_pin_retention.parquet'))
+FROM (SELECT * FROM '{TEST_DIR}/page_pin_retention.parquet' ORDER BY a OFFSET 1);
+----
+true
+
+# an aggregate with a million groups spills as well (the amount spilled varies from run to run)
+statement ok
+SET memory_limit = '50MB';
+
+query I
+SELECT count(*) = (SELECT b_distinct FROM expected) AND sum(s) = (SELECT c_sum FROM expected)
+FROM (SELECT b, sum(c % 1000) AS s FROM '{TEST_DIR}/page_pin_retention.parquet' GROUP BY b);
+----
+true
+
+# a pushed-down filter makes the other columns skip rows inside a page
+statement ok
+SET memory_limit = '100MB';
+
+query I
+SELECT count(*) = 9000 AND sum(b % 1000) = (SELECT sum((hash(i + 1) >> 1)::BIGINT % 1000) FROM range(1000, 10000) t(i))
+FROM '{TEST_DIR}/page_pin_retention.parquet' WHERE id >= 1000 AND id < 10000;
+----
+true
+
+# a limit stops the scan with pages still pinned
+query II
+SELECT count(a), count(b) FROM (SELECT a, b FROM '{TEST_DIR}/page_pin_retention.parquet' LIMIT 5000);
+----
+5000	5000
+
+statement ok
+SET memory_limit = '-1';

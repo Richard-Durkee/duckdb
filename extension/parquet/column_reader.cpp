@@ -133,6 +133,28 @@ ColumnReader::ColumnReader(const ParquetReader &reader, const ParquetColumnSchem
 }
 
 ColumnReader::~ColumnReader() {
+	ReleasePagePin();
+}
+
+void ColumnReader::RetainPagePin() {
+	ReleasePagePin();
+	if (!block || !block->IsManaged() || !reader.page_pin_budget) {
+		return;
+	}
+	const auto bytes = block->GetAllocationSize();
+	if (reader.page_pin_budget->TryAcquire(GetBufferManager(), bytes)) {
+		retained_pin_bytes = bytes;
+	}
+}
+
+void ColumnReader::ReleasePagePin() {
+	if (retained_pin_bytes) {
+		if (block) {
+			block->Unpin();
+		}
+		reader.page_pin_budget->Release(retained_pin_bytes);
+		retained_pin_bytes = 0;
+	}
 }
 
 Allocator &ColumnReader::GetAllocator() {
@@ -553,6 +575,7 @@ void ColumnReader::PrepareRead(optional_ptr<const TableFilter> filter, optional_
 	encoding = ColumnEncoding::INVALID;
 	defined_decoder.reset();
 	page_is_filtered_out = false;
+	ReleasePagePin();
 	block.reset();
 	page_header_arena.Reset();
 	PageHeader page_hdr(page_header_arena);
@@ -788,6 +811,9 @@ void ColumnReader::PrepareDataPage(PageHeader &page_hdr) {
 	auto &v2_header = page_hdr.data_page_header_v2;
 
 	page_rows_available = is_v1 ? v1_header.num_values : v2_header.num_values;
+	// Only data pages take a share. A dictionary page stays pinned through the vectors that reference its strings,
+	// so a share released with the page would not match the memory that is still pinned.
+	RetainPagePin();
 	auto page_encoding = is_v1 ? v1_header.encoding : v2_header.encoding;
 
 	if (HasRepeats()) {

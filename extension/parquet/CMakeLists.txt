@@ -27,6 +27,7 @@ set(PARQUET_EXTENSION_FILES
     read_single_parquet_file.cpp
     parquet_metadata.cpp
     parquet_page_index.cpp
+    parquet_page_pin_budget.cpp
     parquet_prefetch_cost_model.cpp
     parquet_reader.cpp
     parquet_field_id.cpp

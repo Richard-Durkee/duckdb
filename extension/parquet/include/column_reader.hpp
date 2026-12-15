@@ -26,6 +26,7 @@
 #include "decoder/delta_length_byte_array_decoder.hpp"
 #include "decoder/delta_byte_array_decoder.hpp"
 #include "parquet_column_schema.hpp"
+#include "parquet_page_pin_budget.hpp"
 #include "parquet_crypto.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/types/string_type.hpp"
@@ -384,6 +385,10 @@ private:
 	void AllocateBlock(idx_t payload_size);
 	//! Also rebases decoders, since pinning can move block.
 	void PinBlock();
+	//! Try to take a share of the pin budget for the page in block
+	void RetainPagePin();
+	//! Unpin the page in block and give its share back, if it holds one
+	void ReleasePagePin();
 	void RebaseDecoders();
 	//! Callers are the decoder friend classes, which share this one rebase step.
 	template <class DECODER>
@@ -399,9 +404,15 @@ private:
 			reader.PinBlock();
 		}
 		~BlockPinGuard() {
-			if (reader.block) {
-				reader.block->Unpin();
+			// A page with a share of the pin budget stays pinned until its rows are consumed.
+			if (!reader.block) {
+				return;
 			}
+			if (reader.retained_pin_bytes && reader.page_rows_available != 0) {
+				return;
+			}
+			reader.block->Unpin();
+			reader.ReleasePagePin();
 		}
 		BlockPinGuard(const BlockPinGuard &) = delete;
 		BlockPinGuard &operator=(const BlockPinGuard &) = delete;
@@ -427,6 +438,8 @@ private:
 	idx_t page_rows_available;
 	idx_t group_rows_available;
 	idx_t chunk_read_offset;
+	//! The bytes of the pin budget held by the page in block, zero when the page is evictable between vectors
+	idx_t retained_pin_bytes = 0;
 	uint16_t page_ordinal = 0;
 
 	//! The OffsetIndex of the column chunk and the rows of the row group that may match the filters (both owned by

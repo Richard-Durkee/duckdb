@@ -207,6 +207,13 @@ public:
 		ResizeableBuffer &buffer;
 	};
 
+	bool IsManaged() const {
+		return block_handle != nullptr;
+	}
+	idx_t GetAllocationSize() const {
+		return alloc_len;
+	}
+
 	shared_ptr<BlockHandle> &GetBlockHandle() {
 		return block_handle;
 	}
