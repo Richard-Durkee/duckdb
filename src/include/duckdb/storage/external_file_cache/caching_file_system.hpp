@@ -124,6 +124,8 @@ private:
 	//! Whether validation metadata permits using cached blocks.
 	bool CanUseCache();
 	bool CanUseCache(const CacheValidationInfo &cached) const DUCKDB_REQUIRES_SHARED(file_handle_mutex);
+	//! How many cache blocks long the pieces are into which a large read is split.
+	idx_t GetReadSplitFactor() const;
 	//! Read without caching, splitting large reads of cacheable files into parallel reads of at most a block.
 	void ReadUncached(data_ptr_t buffer, idx_t nr_bytes, idx_t location);
 	//! Reconcile cached blocks with validation metadata observed while reading them.
@@ -132,6 +134,9 @@ private:
 	void RecordReadThroughput(double total_seconds, idx_t bytes);
 
 private:
+	//! Remote reads are split into pieces of this many cache blocks.
+	static constexpr idx_t REMOTE_READ_SPLIT_FACTOR = 2;
+
 	Context &context;
 
 	//! The file system, held directly because the caching file system can be destroyed before this handle

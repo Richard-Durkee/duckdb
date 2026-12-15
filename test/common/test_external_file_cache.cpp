@@ -793,11 +793,43 @@ TEST_CASE("Reads of remote files are rounded out to the minimum blocks around th
 
 	const idx_t long_read = 5 * MIN_BLOCK_SIZE + 10;
 	REQUIRE(ReadFull(*handle, MAX_BLOCK_SIZE + 1, long_read) == content.substr(long_read, MAX_BLOCK_SIZE + 1));
-	REQUIRE(remote_fs->TakeReads() ==
-	        vector<FileRange> {{5 * MIN_BLOCK_SIZE, MAX_BLOCK_SIZE}, {9 * MIN_BLOCK_SIZE, MIN_BLOCK_SIZE}});
+	// a read of up to two blocks is one request
+	REQUIRE(remote_fs->TakeReads() == vector<FileRange> {{5 * MIN_BLOCK_SIZE, MAX_BLOCK_SIZE + MIN_BLOCK_SIZE}});
 
 	REQUIRE(ReadFull(*handle, 10, FILE_SIZE - 10) == content.substr(FILE_SIZE - 10, 10));
 	REQUIRE(remote_fs->TakeReads() == vector<FileRange> {{16 * MIN_BLOCK_SIZE, 100}});
+}
+
+TEST_CASE("Large reads of remote files are split into pieces of two cache blocks", "[external_file_cache]") {
+	DuckDB db = MakeCacheLocalFilesDB();
+	auto &db_instance = *db.instance;
+	auto remote_fs = make_uniq<EFCTrackingFileSystem>();
+
+	const idx_t BLOCK_SIZE = 4096;
+	const idx_t PIECE_SIZE = 2 * BLOCK_SIZE;
+	Connection con(db);
+	con.Query(StringUtil::Format("SET external_file_cache_remote_max_block_size=%llu", BLOCK_SIZE));
+	const idx_t FILE_SIZE = 2 * PIECE_SIZE + BLOCK_SIZE + 100;
+	auto content = MakeTestContent(FILE_SIZE);
+	EFCTestFileGuard test_file("test_efc_remote_pieces.bin", content);
+
+	BoundFileSystem cfs_bound(*remote_fs, nullptr);
+
+	CachingFileSystem cfs(cfs_bound, db_instance);
+	auto handle =
+	    cfs.OpenFile(MakeTestOpenFileInfo(CACHING_TEST_REMOTE_PREFIX + test_file.GetPath()), ReaderSizedFlags());
+	auto &cache = db_instance.GetExternalFileCache();
+
+	// the file is read in pieces of two blocks, not in blocks
+	REQUIRE(ReadFull(*handle, FILE_SIZE) == content);
+	REQUIRE(remote_fs->TakeReads() ==
+	        vector<FileRange> {{0, PIECE_SIZE}, {PIECE_SIZE, PIECE_SIZE}, {2 * PIECE_SIZE, BLOCK_SIZE + 100}});
+	REQUIRE(CountCachedBlocks(cache) == 3);
+	REQUIRE(TotalCachedBytes(cache) == FILE_SIZE);
+
+	// a read inside a cached piece is served from the cache
+	REQUIRE(ReadFull(*handle, BLOCK_SIZE, BLOCK_SIZE + 10) == content.substr(BLOCK_SIZE + 10, BLOCK_SIZE));
+	REQUIRE(remote_fs->TakeReads().empty());
 }
 
 TEST_CASE("Short reads of local files are not widened", "[external_file_cache]") {
