@@ -256,6 +256,15 @@ bool CompressedStringScanState::EnsureDictionary() {
 	D_ASSERT(layout.dict_count >= 1);
 	validity.SetInvalid(0);
 
+	if (layout.mode == DictFSSTMode::DICT_FSST) {
+		// entry 0 is NULL and has no bytes
+		dict_child_data[0] = string_t(nullptr, 0);
+		const auto bytes = layout.dictionary.GetBytes(0, layout.dictionary.Size());
+		FSSTPrimitives::DecompressConsecutive(decoder, StringVector::GetStringAllocator(dict_data), bytes.data(),
+		                                      string_lengths.data() + 1, layout.dict_count - 1, all_values_inlined,
+		                                      dict_child_data + 1);
+		return true;
+	}
 	uint32_t offset = 0;
 	for (uint32_t i = 0; i < layout.dict_count; i++) {
 		//! We can uncompress during fetching, we need the length of the string inside the dictionary
@@ -349,6 +358,24 @@ void CompressedStringScanState::ScanToFlatVector(Vector &result, idx_t result_of
 	result.Verify();
 }
 
+//! Decoding strings as one stream has a small fixed cost, which a few strings do not make up for
+static constexpr idx_t MINIMUM_STREAM_STRINGS = 16;
+
+static bool IsConsecutive(const SelectionVector &sel, const idx_t sel_count) {
+	if (sel_count == 0 || sel.get_index(sel_count - 1) - sel.get_index(0) != sel_count - 1) {
+		return false;
+	}
+	if (!sel.IsSet()) {
+		return true;
+	}
+	const auto first = sel.get_index(0);
+	bool consecutive = true;
+	for (idx_t i = 1; i < sel_count; i++) {
+		consecutive &= sel.get_index(i) == first + i;
+	}
+	return consecutive;
+}
+
 void CompressedStringScanState::Select(Vector &result, idx_t result_offset, idx_t start, const SelectionVector &sel,
                                        idx_t sel_count, StringScanType string_scan_type) {
 	// The last selected row bounds the unpacked range, so selections must be ordered.
@@ -390,6 +417,32 @@ void CompressedStringScanState::Select(Vector &result, idx_t result_offset, idx_
 				continue;
 			}
 			result_data.WriteStringRef(dictionary_values[string_number]);
+		}
+	} else if (sel_count >= MINIMUM_STREAM_STRINGS && IsConsecutive(sel, sel_count)) {
+		// consecutive rows of an FSST_ONLY segment are stored back to back
+		D_ASSERT(layout.mode == DictFSSTMode::FSST_ONLY);
+		LoadStringLengths();
+		// the child rows of a LIST or ARRAY are scanned at once, so there can be far more rows than fit in a vector
+		static constexpr idx_t BATCH_SIZE = 512;
+		string_t strings[BATCH_SIZE];
+		const auto first = start_offset + sel.get_index(0);
+		for (idx_t batch_start = 0; batch_start < sel_count; batch_start += BATCH_SIZE) {
+			const auto batch_count = MinValue<idx_t>(sel_count - batch_start, BATCH_SIZE);
+			const auto string_number = first + batch_start;
+			if (decompress_position > string_number) {
+				throw InternalException("DICT_FSST: not performing a sequential scan?");
+			}
+			for (; decompress_position < string_number; decompress_position++) {
+				decompress_offset += string_lengths[decompress_position];
+			}
+			const auto bytes =
+			    layout.dictionary.GetBytes(decompress_offset, layout.dictionary.Size() - decompress_offset);
+			FSSTPrimitives::DecompressConsecutive(decoder, StringVector::GetStringAllocator(result), bytes.data(),
+			                                      string_lengths.data() + string_number, batch_count,
+			                                      all_values_inlined, strings);
+			for (idx_t i = 0; i < batch_count; i++) {
+				result_data.WriteStringRef(strings[i]);
+			}
 		}
 	} else {
 		LoadStringLengths();

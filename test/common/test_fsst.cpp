@@ -1,7 +1,11 @@
 #include "catch.hpp"
+#include "test_exception_matcher.hpp"
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/fsst.hpp"
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/vector.hpp"
+#include "duckdb/storage/arena_allocator.hpp"
 #include "fsst.h"
 
 using namespace duckdb;
@@ -33,6 +37,35 @@ vector<uint8_t> GreedyFSST(const vector<uint8_t> &input, const duckdb_fsst_decod
 		} else {
 			offset += match_length;
 		}
+	}
+	return result;
+}
+
+//! Code c stands for the (c % 8) + 1 bytes c, c + 1, ...
+duckdb_fsst_decoder_t MakeDecoder() {
+	duckdb_fsst_decoder_t decoder;
+	memset(&decoder, 0, sizeof(decoder));
+	for (idx_t code = 0; code < FSST_ESC; code++) {
+		uint8_t symbol[8];
+		for (idx_t i = 0; i < 8; i++) {
+			symbol[i] = static_cast<uint8_t>(code + i);
+		}
+		memcpy(&decoder.symbol[code], symbol, sizeof(symbol));
+		decoder.len[code] = static_cast<uint8_t>(code % 8 + 1);
+	}
+	return decoder;
+}
+
+vector<string> DecompressConsecutive(const vector<uint8_t> &compressed, const vector<uint32_t> &lengths,
+                                     bool all_values_inlined) {
+	auto decoder = MakeDecoder();
+	ArenaAllocator allocator(Allocator::DefaultAllocator());
+	vector<string_t> strings(lengths.size());
+	FSSTPrimitives::DecompressConsecutive(&decoder, allocator, compressed.data(), lengths.data(), lengths.size(),
+	                                      all_values_inlined, strings.data());
+	vector<string> result;
+	for (auto &str : strings) {
+		result.push_back(str.GetString());
 	}
 	return result;
 }
@@ -91,3 +124,62 @@ TEST_CASE("FSST uses the longest symbol across former chunk boundaries", "[fsst]
 		}
 	}
 }
+
+TEST_CASE("FSST strings decoded as one stream match strings decoded one by one", "[fsst]") {
+	auto decoder = MakeDecoder();
+	uint32_t state = 42;
+	auto next_random = [&]() {
+		state = state * 1664525 + 1013904223;
+		return state >> 16;
+	};
+	for (idx_t escape_percentage : {0, 2, 50, 100}) {
+		vector<uint8_t> compressed;
+		vector<uint32_t> lengths;
+		vector<string> expected;
+		for (idx_t i = 0; i < 3000; i++) {
+			// mostly short strings, some empty ones, and some that are too long to share a stream
+			const idx_t symbol_count = i % 500 == 499 ? 4000 + next_random() % 1000 : next_random() % 20;
+			const auto offset = compressed.size();
+			for (idx_t k = 0; k < symbol_count; k++) {
+				if (next_random() % 100 < escape_percentage) {
+					compressed.push_back(FSST_ESC);
+					// the literal can be the escape code itself
+					compressed.push_back(static_cast<uint8_t>(next_random() % 4 ? next_random() % 256 : FSST_ESC));
+				} else {
+					compressed.push_back(static_cast<uint8_t>(next_random() % FSST_ESC));
+				}
+			}
+			const auto length = compressed.size() - offset;
+			vector<uint8_t> decoded(length * 8 + 8);
+			const auto decoded_size =
+			    duckdb_fsst_decompress(&decoder, length, compressed.data() + offset, decoded.size(), decoded.data());
+			lengths.push_back(NumericCast<uint32_t>(length));
+			expected.emplace_back(const_char_ptr_cast(decoded.data()), decoded_size);
+		}
+		CAPTURE(escape_percentage);
+		REQUIRE(DecompressConsecutive(compressed, lengths, false) == expected);
+	}
+}
+
+// nothing is inlined with DUCKDB_DEBUG_NO_INLINE
+#ifndef DUCKDB_DEBUG_NO_INLINE
+TEST_CASE("Corrupt FSST strings are rejected when decoded as one stream", "[fsst]") {
+	// codes 0 and 7 stand for one and eight bytes
+	REQUIRE(DecompressConsecutive({0, FSST_ESC, 'x', 7}, {1, 2, 1}, true).size() == 3);
+	// a string ends between an escape code and its literal
+	REQUIRE_THROWS_MATCHES(
+	    DecompressConsecutive({0, FSST_ESC, 'x', 7}, {2, 1, 1}, false), std::exception,
+	    ExceptionMatches(ExceptionType::DATA_CORRUPTION, Catch::Contains("escape code has no following byte")));
+	// the last string ends with an escape code
+	REQUIRE_THROWS_MATCHES(
+	    DecompressConsecutive({0, 7, FSST_ESC}, {1, 2}, false), std::exception,
+	    ExceptionMatches(ExceptionType::DATA_CORRUPTION, Catch::Contains("escape code has no following byte")));
+	// sixteen bytes do not fit in an inlined string
+	REQUIRE(DecompressConsecutive({0, 7, 7}, {1, 2}, false)[1].size() == 16);
+	REQUIRE_THROWS_MATCHES(DecompressConsecutive({0, 7, 7}, {1, 2}, true), std::exception,
+	                       ExceptionMatches(ExceptionType::DATA_CORRUPTION, Catch::Contains("should be <=12 bytes")));
+	// also for strings that are decoded on their own
+	REQUIRE_THROWS_MATCHES(DecompressConsecutive(vector<uint8_t>(5000, 7), {5000}, true), std::exception,
+	                       ExceptionMatches(ExceptionType::DATA_CORRUPTION, Catch::Contains("should be <=12 bytes")));
+}
+#endif

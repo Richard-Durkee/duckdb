@@ -39,6 +39,7 @@ private:
 	};
 
 	[[noreturn]] static void ThrowInvalidCompressedString();
+	[[noreturn]] static void ThrowInvalidInlinedLength(idx_t decompressed_string_size);
 
 public:
 	static string_t DecompressValue(void *duckdb_fsst_decoder, ArenaAllocator &str_allocator,
@@ -68,9 +69,7 @@ public:
 			ThrowInvalidCompressedString();
 		}
 		if (decompressed_string_size > string_t::INLINE_LENGTH) {
-			throw DataCorruptionException(
-			    "Corrupt database file: decoded FSST string of >=%llu bytes (should be <=%llu bytes)",
-			    decompressed_string_size, string_t::INLINE_LENGTH);
+			ThrowInvalidInlinedLength(decompressed_string_size);
 		}
 		D_ASSERT(decompressed_string_size <= string_t::INLINE_LENGTH);
 		result.str.SetSizeAndFinalize(UnsafeNumericCast<uint32_t>(decompressed_string_size), string_t::INLINE_LENGTH);
@@ -78,5 +77,11 @@ public:
 	}
 	static string DecompressValue(void *duckdb_fsst_decoder, const char *compressed_string,
 	                              const idx_t compressed_string_len, vector<unsigned char> &decompress_buffer);
+	//! Decompress "count" strings that are stored back to back in "compressed", and whose compressed lengths are in
+	//! "lengths". The strings are decoded as one stream, so no string pays for leaving the decoding loop.
+	//! "all_values_inlined" promises that every decompressed string can be inlined, and throws if one can not.
+	static void DecompressConsecutive(void *duckdb_fsst_decoder, ArenaAllocator &str_allocator,
+	                                  const_data_ptr_t compressed, const uint32_t *lengths, idx_t count,
+	                                  bool all_values_inlined, string_t *result);
 };
 } // namespace duckdb
