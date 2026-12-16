@@ -178,6 +178,16 @@ static unique_ptr<FunctionData> ReadSingleParquetFileBind(ClientContext &context
 static virtual_column_map_t ReadSingleParquetFileVirtualColumns(ClientContext &context,
                                                                 optional_ptr<FunctionData> bind_data);
 
+//! The columns that the file is declared to have at most one row per value of
+static vector<vector<Identifier>> ReadSingleParquetFileUniqueColumns(optional_ptr<const FunctionData> bind_data) {
+	vector<vector<Identifier>> result;
+	auto &unique_columns = bind_data->Cast<ReadSingleParquetFileData>().options.unique_columns;
+	if (!unique_columns.empty()) {
+		result.emplace_back(unique_columns.begin(), unique_columns.end());
+	}
+	return result;
+}
+
 //! The columns of this file, as the parquet reader describes them
 static vector<MultiFileColumnDefinition> ReadSingleParquetFileColumns(ClientContext &context,
                                                                       const FunctionData &bind_data) {
@@ -585,6 +595,7 @@ TableFunction ParquetScanFunction::GetSingleFileFunction() {
 	read_parquet.cardinality = ReadSingleParquetFileCardinality;
 	read_parquet.statistics_extended = ReadSingleParquetFileStatistics;
 	read_parquet.get_virtual_columns = ReadSingleParquetFileVirtualColumns;
+	read_parquet.get_unique_columns = ReadSingleParquetFileUniqueColumns;
 	read_parquet.get_partition_stats = ReadSingleParquetFilePartitionStats;
 	read_parquet.get_metrics = ReadSingleParquetFileGetMetrics;
 	read_parquet.projection_pushdown = true;

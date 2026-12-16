@@ -336,6 +336,9 @@ struct ParquetOptions {
 	shared_ptr<ParquetEncryptionConfig> encryption_config;
 
 	idx_t explicit_cardinality = 0;
+	//! Columns (by name) that all files read together have at most one row per value of, with NULL counting as a value.
+	//! Not checked.
+	vector<string> unique_columns;
 	bool can_have_nan = false; // if floats or doubles can contain NaN values (ignored if nan_count is present)
 	ParquetPrefetchStrategyOption prefetch_strategy = ParquetPrefetchStrategyOption::AUTO;
 	StringColumnReader::Utf8ValidationOption utf8_validation_option =

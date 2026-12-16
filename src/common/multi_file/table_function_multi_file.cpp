@@ -640,6 +640,18 @@ void TableFunctionMultiFileWrapper::GetVirtualColumns(ClientContext &context, Mu
 	}
 }
 
+vector<vector<Identifier>> TableFunctionMultiFileWrapper::GetUniqueColumns(const MultiFileBindData &bind_data) {
+	if (!function.get_unique_columns) {
+		return vector<vector<Identifier>>();
+	}
+	// the unique columns are those the wrapped function reports for a file of it
+	auto &data = bind_data.bind_data->Cast<TableFunctionMultiFileData>();
+	if (!data.options.schema_bind_data) {
+		return vector<vector<Identifier>>();
+	}
+	return function.get_unique_columns(data.options.schema_bind_data.get());
+}
+
 void TableFunctionMultiFileWrapper::ReadFilesForStatistics(ClientContext &context, MultiFileBindData &bind_data) {
 	auto &data = bind_data.bind_data->Cast<TableFunctionMultiFileData>();
 	bind_data.multi_file_reader->ReadFilesForStatistics(context, *bind_data.file_list, bind_data, data.options,
@@ -648,6 +660,15 @@ void TableFunctionMultiFileWrapper::ReadFilesForStatistics(ClientContext &contex
 
 void TableFunctionMultiFileWrapper::FinalizeBindData(MultiFileBindData &multi_file_data) {
 	auto &data = multi_file_data.bind_data->Cast<TableFunctionMultiFileData>();
+	// the unique columns that the function reports must be columns of the scan
+	for (auto &columns : GetUniqueColumns(multi_file_data)) {
+		for (auto &column : columns) {
+			if (std::find(multi_file_data.names.begin(), multi_file_data.names.end(), column) ==
+			    multi_file_data.names.end()) {
+				throw BinderException("Unique column %s is not a column of the scan", column);
+			}
+		}
+	}
 	if (multi_file_data.initial_reader) {
 		// the cardinality estimate comes from the first file - keep it, as a filter pushdown can prune that file's
 		// reader before the optimizer asks for the estimate

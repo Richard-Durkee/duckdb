@@ -32,6 +32,11 @@ ANALYZE;
 statement ok
 SET explain_output='optimized_only';
 
+# the estimate of the grouped aggregate is under test: with a pre-aggregation of the dimension, the aggregate above the
+# join is removed because the key of the fact table makes its groups unique
+statement ok
+SET disabled_optimizers='partial_aggregate_pushdown';
+
 # Matching at most one row preserves the left input's composite key.
 query II
 EXPLAIN (FORMAT compact)

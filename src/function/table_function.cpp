@@ -26,10 +26,10 @@ BaseTableFunction::BaseTableFunction(table_function_t function_, table_function_
       statistics_extended(nullptr), dependency(nullptr), cardinality(nullptr), get_metrics(nullptr),
       pushdown_complex_filter(nullptr), pushdown_expression(nullptr), to_string(nullptr), table_scan_progress(nullptr),
       table_in_out_progress(nullptr), get_partition_data(nullptr), get_bind_info(nullptr), get_table_entry(nullptr),
-      projection_expression_pushdown(nullptr), get_multi_file_reader(nullptr), supports_pushdown_type(nullptr),
-      supports_pushdown_extract(nullptr), get_partition_info(nullptr), get_partition_stats(nullptr),
-      get_virtual_columns(nullptr), get_row_id_columns(nullptr), set_scan_order(nullptr), serialize(nullptr),
-      deserialize(nullptr), projection_pushdown(false), filter_pushdown(false), filter_prune(false),
+      get_unique_columns(nullptr), projection_expression_pushdown(nullptr), get_multi_file_reader(nullptr),
+      supports_pushdown_type(nullptr), supports_pushdown_extract(nullptr), get_partition_info(nullptr),
+      get_partition_stats(nullptr), get_virtual_columns(nullptr), get_row_id_columns(nullptr), set_scan_order(nullptr),
+      serialize(nullptr), deserialize(nullptr), projection_pushdown(false), filter_pushdown(false), filter_prune(false),
       sampling_pushdown(false), late_materialization(false),
       return_type(TableFunctionReturnType::TABLE_RETURNING_FUNCTION) {
 }
@@ -103,6 +103,7 @@ BoundTableFunction::BoundTableFunction(shared_ptr<const TableFunction> function_
 	get_partition_data = function.get_partition_data;
 	get_bind_info = function.get_bind_info;
 	get_table_entry = function.get_table_entry;
+	get_unique_columns = function.get_unique_columns;
 	projection_expression_pushdown = function.projection_expression_pushdown;
 	get_multi_file_reader = function.get_multi_file_reader;
 	supports_pushdown_type = function.supports_pushdown_type;
@@ -175,6 +176,7 @@ bool BaseTableFunction::operator==(const BaseTableFunction &rhs) const {
 	       to_string == rhs.to_string && to_sql == rhs.to_sql && table_scan_progress == rhs.table_scan_progress &&
 	       table_in_out_progress == rhs.table_in_out_progress && get_partition_data == rhs.get_partition_data &&
 	       get_bind_info == rhs.get_bind_info && get_table_entry == rhs.get_table_entry &&
+	       get_unique_columns == rhs.get_unique_columns &&
 	       projection_expression_pushdown == rhs.projection_expression_pushdown &&
 	       get_multi_file_reader == rhs.get_multi_file_reader && supports_pushdown_type == rhs.supports_pushdown_type &&
 	       stability == rhs.stability && get_partition_info == rhs.get_partition_info &&

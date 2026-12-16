@@ -96,6 +96,10 @@ shared_ptr<BaseFileReader> MultiFileReaderInterface::CreateReader(ClientContext 
 void MultiFileReaderInterface::GetBindInfo(const TableFunctionData &bind_data, BindInfo &info) {
 }
 
+vector<vector<Identifier>> MultiFileReaderInterface::GetUniqueColumns(const MultiFileBindData &bind_data) {
+	return vector<vector<Identifier>>();
+}
+
 void MultiFileReaderInterface::GetVirtualColumns(ClientContext &context, MultiFileBindData &bind_data,
                                                  virtual_column_map_t &result) {
 }

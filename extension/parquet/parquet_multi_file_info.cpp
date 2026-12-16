@@ -323,6 +323,7 @@ void ParquetScanFunction::AddNamedParameters(TableFunction &table_function) {
 		    .Add("debug_use_openssl", LogicalType::BOOLEAN)
 		    .Add("compression", LogicalType::VARCHAR)
 		    .Add("explicit_cardinality", LogicalType::UBIGINT)
+		    .Add("unique_columns", LogicalType::LIST(LogicalType::VARCHAR))
 		    .Add("encryption_config", LogicalTypeId::ANY)
 		    .Add("parquet_version", LogicalType::VARCHAR)
 		    .Add("can_have_nan", LogicalType::BOOLEAN)
@@ -450,6 +451,24 @@ bool ParquetMultiFileInfo::ParseOption(ClientContext &context, const Identifier 
 	}
 	if (key == "explicit_cardinality") {
 		options.explicit_cardinality = UBigIntValue::Get(val);
+		return true;
+	}
+	if (key == "unique_columns") {
+		for (auto &child : ListValue::GetChildren(val)) {
+			if (child.IsNull()) {
+				throw BinderException("Cannot use NULL as a column name in %s", key);
+			}
+			auto &name = StringValue::Get(child);
+			for (auto &other : options.unique_columns) {
+				if (StringUtil::CIEquals(other, name)) {
+					throw BinderException("Column \"%s\" is listed twice in %s", name, key);
+				}
+			}
+			options.unique_columns.push_back(name);
+		}
+		if (options.unique_columns.empty()) {
+			throw BinderException("%s needs at least one column name", key);
+		}
 		return true;
 	}
 	if (key == "encryption_config") {

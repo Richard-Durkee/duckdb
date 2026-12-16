@@ -188,7 +188,7 @@ logical_opt	<REGEX>:(?s).*─ Aggregate ─.*─ Aggregate ─.*
 
 # a LEFT join against a side that is not key-unique duplicates the left keys ...
 query II
-EXPLAIN SELECT DISTINCT p.k FROM pk p LEFT JOIN r ON p.k = r.k;
+EXPLAIN SELECT DISTINCT p.k, r.c FROM pk p LEFT JOIN r ON p.k = r.k;
 ----
 logical_opt	<REGEX>:(?s).*─ Aggregate ─.*
 

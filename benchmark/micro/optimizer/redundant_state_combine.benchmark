@@ -1,0 +1,20 @@
+# name: benchmark/micro/optimizer/redundant_state_combine.benchmark
+# description: Group by a key of the dimension table: the aggregate above the join of a pre-aggregated fact table is removed
+# group: [optimizer]
+
+name Redundant State Combine
+group micro
+subgroup optimizer
+
+load
+CREATE TABLE fact AS
+SELECT (i * 7919 % 200000)::INTEGER AS sk, 2000 + i % 3 AS y, (i % 101)::INTEGER AS v
+FROM range(8000000) t(i);
+CREATE TABLE dim(sk INTEGER PRIMARY KEY, id VARCHAR UNIQUE NOT NULL, name VARCHAR, grp VARCHAR);
+INSERT INTO dim SELECT i, 'id' || i, 'name' || (i % 1000), 'grp' || (i % 97) FROM range(200000) t(i);
+ANALYZE;
+
+run
+SELECT id, name, grp, y, sum(v) AS s, count(*) AS c
+FROM fact JOIN dim USING (sk)
+GROUP BY id, name, grp, y

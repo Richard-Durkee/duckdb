@@ -104,6 +104,14 @@ private:
 	static vector<column_binding_set_t> RemapUniqueSets(const vector<column_binding_set_t> &sets,
 	                                                    const column_binding_map_t<ColumnBinding> &bindings);
 	vector<column_binding_set_t> ComputeJoinUniqueSets(LogicalComparisonJoin &join);
+	//! The columns of the input that the equality conditions compare with a value that is fixed for a row of the other
+	//! input. With identical_values, only columns whose equal values are the same value (no collations, no floats)
+	static column_binding_set_t GetEquatedKeys(const vector<JoinCondition> &conditions, idx_t input_index,
+	                                           bool identical_values);
+	static void AddKeyDeterminedUniqueSets(const LogicalComparisonJoin &join, idx_t kept_side,
+	                                       const vector<column_binding_set_t> &kept_sets,
+	                                       const vector<column_binding_set_t> &key_sets,
+	                                       vector<column_binding_set_t> &result);
 
 private:
 	const DistinctnessPropagation propagation;

@@ -1,0 +1,169 @@
+# name: test/optimizer/parquet_unique_columns.test
+# description: unique_columns tells the optimizer that a Parquet scan has at most one row per value of some columns
+# group: [optimizer]
+
+require parquet
+
+require vector_size 2048
+
+statement ok
+COPY (SELECT i AS sk, 'id' || i AS id, 'name' || (i % 10) AS name, 'grp' || (i % 7) AS grp FROM range(1000) t(i)) TO '{TEST_DIR}/unique_dim.parquet' (FORMAT PARQUET);
+
+statement ok
+COPY (SELECT i AS a, i % 3 AS b, i AS c FROM range(30) t(i)) TO '{TEST_DIR}/unique_pair.parquet' (FORMAT PARQUET);
+
+statement ok
+COPY (SELECT i % 1000 AS sk, 2000 + i % 3 AS y, i % 101 AS v FROM range(300000) t(i)) TO '{TEST_DIR}/unique_fact.parquet' (FORMAT PARQUET);
+
+statement ok
+CREATE VIEW fact AS SELECT * FROM read_parquet('{TEST_DIR}/unique_fact.parquet');
+
+statement ok
+SET explain_output = 'optimized_only';
+
+# ---------------------------------------------------------------------------------------------------------------
+# 1. DISTINCT over a scan
+# ---------------------------------------------------------------------------------------------------------------
+
+# without the option nothing is known about the files
+query II
+EXPLAIN SELECT DISTINCT id FROM read_parquet('{TEST_DIR}/unique_dim.parquet');
+----
+logical_opt	<REGEX>:(?s).*Aggregate.*
+
+query II
+EXPLAIN SELECT DISTINCT id FROM read_parquet('{TEST_DIR}/unique_dim.parquet', unique_columns = ['id']);
+----
+logical_opt	<!REGEX>:(?s).*Aggregate.*
+
+# the case of the column name does not matter, and the key can be read through a view
+statement ok
+CREATE VIEW dim AS SELECT * FROM read_parquet('{TEST_DIR}/unique_dim.parquet', unique_columns = ['ID']);
+
+query II
+EXPLAIN SELECT DISTINCT id, name FROM dim;
+----
+logical_opt	<!REGEX>:(?s).*Aggregate.*
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT id, name FROM dim);
+----
+1000
+
+# a key with two columns: both have to be among the distinct columns
+query II
+EXPLAIN SELECT DISTINCT a, b FROM read_parquet('{TEST_DIR}/unique_pair.parquet', unique_columns = ['a', 'b']);
+----
+logical_opt	<!REGEX>:(?s).*Aggregate.*
+
+query II
+EXPLAIN SELECT DISTINCT a FROM read_parquet('{TEST_DIR}/unique_pair.parquet', unique_columns = ['a', 'b']);
+----
+logical_opt	<REGEX>:(?s).*Aggregate.*
+
+query II
+EXPLAIN SELECT DISTINCT b FROM read_parquet('{TEST_DIR}/unique_pair.parquet', unique_columns = ['a', 'b']);
+----
+logical_opt	<REGEX>:(?s).*Aggregate.*
+
+# a column of the key that is not read gives no proof
+query II
+EXPLAIN SELECT DISTINCT b FROM read_parquet('{TEST_DIR}/unique_pair.parquet', unique_columns = ['c', 'b']) WHERE c > 3;
+----
+logical_opt	<REGEX>:(?s).*Aggregate.*
+
+# a key that is not among the distinct columns
+query II
+EXPLAIN SELECT DISTINCT name FROM dim;
+----
+logical_opt	<REGEX>:(?s).*Aggregate.*
+
+# ---------------------------------------------------------------------------------------------------------------
+# 2. the aggregate above a join with a pre-aggregated table is removed
+# ---------------------------------------------------------------------------------------------------------------
+
+statement ok
+SET disabled_optimizers = 'partial_aggregate_pushdown';
+
+statement ok
+CREATE TABLE expected AS
+SELECT id, name, y, sum(v) AS s, count(*) AS c FROM fact JOIN read_parquet('{TEST_DIR}/unique_dim.parquet') USING (sk) GROUP BY id, name, y;
+
+statement ok
+RESET disabled_optimizers;
+
+query II
+EXPLAIN SELECT id, name, y, sum(v), count(*) FROM fact JOIN dim USING (sk) GROUP BY id, name, y;
+----
+logical_opt	<!REGEX>:(?s).*combine_aggr.*
+
+query II
+EXPLAIN SELECT id, name, y, sum(v), count(*) FROM fact JOIN read_parquet('{TEST_DIR}/unique_dim.parquet') USING (sk) GROUP BY id, name, y;
+----
+logical_opt	<REGEX>:(?s).*combine_aggr.*
+
+query I
+SELECT count(*) FROM (
+	SELECT id, name, y, sum(v) AS s, count(*) AS c FROM fact JOIN dim USING (sk) GROUP BY id, name, y
+) r JOIN expected e USING (id, name, y) WHERE r.s = e.s AND r.c = e.c;
+----
+3000
+
+# a key with a column that is not among the groups: the aggregate stays
+statement ok
+CREATE VIEW dim_pair AS SELECT * FROM read_parquet('{TEST_DIR}/unique_dim.parquet', unique_columns = ['id', 'grp']);
+
+query II
+EXPLAIN SELECT id, name, y, sum(v), count(*) FROM fact JOIN dim_pair USING (sk) GROUP BY id, name, y;
+----
+logical_opt	<REGEX>:(?s).*combine_aggr.*
+
+# ---------------------------------------------------------------------------------------------------------------
+# 3. several files, and files with different columns
+# ---------------------------------------------------------------------------------------------------------------
+
+statement ok
+COPY (SELECT i AS id, i * 2 AS a FROM range(5) t(i)) TO '{TEST_DIR}/unique_part1.parquet' (FORMAT PARQUET);
+
+statement ok
+COPY (SELECT i AS id, 'x' AS b FROM range(5, 10) t(i)) TO '{TEST_DIR}/unique_part2.parquet' (FORMAT PARQUET);
+
+query II
+EXPLAIN SELECT DISTINCT id FROM read_parquet('{TEST_DIR}/unique_part*.parquet', unique_columns = ['id']);
+----
+logical_opt	<!REGEX>:(?s).*Aggregate.*
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT id FROM read_parquet('{TEST_DIR}/unique_part*.parquet', unique_columns = ['id'], union_by_name = true));
+----
+10
+
+# the column has to be in the scan, also when only some of the files have it
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/unique_part*.parquet', unique_columns = ['b']);
+----
+Binder Error: Unique column "b" is not a column of the scan
+
+# ---------------------------------------------------------------------------------------------------------------
+# 4. errors
+# ---------------------------------------------------------------------------------------------------------------
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/unique_dim.parquet', unique_columns = ['missing']);
+----
+Binder Error: Unique column "missing" is not a column of the scan
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/unique_dim.parquet', unique_columns = ['id', 'ID']);
+----
+Binder Error: Column "ID" is listed twice in "unique_columns"
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/unique_dim.parquet', unique_columns = []);
+----
+Binder Error: "unique_columns" needs at least one column name
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/unique_dim.parquet', unique_columns = [NULL]);
+----
+Binder Error: Cannot use NULL as a column name in "unique_columns"

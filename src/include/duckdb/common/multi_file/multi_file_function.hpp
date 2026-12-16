@@ -63,6 +63,8 @@ struct MultiFileReaderInterface {
 	                            bool union_by_name, vector<LogicalType> &return_types, vector<Identifier> &names);
 	virtual void FinalizeBindData(MultiFileBindData &multi_file_data);
 	virtual void GetBindInfo(const TableFunctionData &bind_data, BindInfo &info);
+	//! The sets of columns (by name) that the files have at most one row per value of, with NULL counting as a value
+	virtual vector<vector<Identifier>> GetUniqueColumns(const MultiFileBindData &bind_data);
 	virtual optional_idx MaxThreads(const MultiFileBindData &bind_data_p, const MultiFileGlobalState &global_state,
 	                                FileExpandResult expand_result);
 	virtual optional_idx MaxThreads(ClientContext &context, const MultiFileBindData &bind_data_p,
@@ -119,6 +121,7 @@ public:
 		table_scan_progress = MultiFileProgress;
 		get_partition_data = MultiFileGetPartitionData;
 		get_bind_info = MultiFileGetBindInfo;
+		get_unique_columns = MultiFileGetUniqueColumns;
 		projection_pushdown = true;
 		pushdown_complex_filter = MultiFileComplexFilterPushdown;
 		get_partition_info = MultiFileGetPartitionInfo;
@@ -1470,6 +1473,11 @@ public:
 			data.file_list = std::move(new_list);
 			MultiFileReader::PruneReaders(data, *data.file_list);
 		}
+	}
+
+	static vector<vector<Identifier>> MultiFileGetUniqueColumns(optional_ptr<const FunctionData> bind_data) {
+		auto &multi_file_data = bind_data->Cast<MultiFileBindData>();
+		return multi_file_data.interface->GetUniqueColumns(multi_file_data);
 	}
 
 	static BindInfo MultiFileGetBindInfo(TableFunctionGetBindInfoInput &input) {

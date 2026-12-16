@@ -111,6 +111,10 @@ typedef BindInfo (*table_function_get_bind_info_t)(TableFunctionGetBindInfoInput
 //! The table a bound call scans, if it scans one - see LogicalGet::GetTable
 typedef optional_ptr<TableCatalogEntry> (*table_function_get_table_entry_t)(optional_ptr<const FunctionData> bind_data);
 
+//! The sets of columns (by name) that the scan has at most one row per value of, with NULL counting as a value. The
+//! function has to guarantee this for every execution of the bound call
+typedef vector<vector<Identifier>> (*table_function_get_unique_columns_t)(optional_ptr<const FunctionData> bind_data);
+
 typedef unique_ptr<MultiFileReader> (*table_function_get_multi_file_reader_t)(const BoundTableFunction &);
 
 typedef bool (*table_function_supports_pushdown_type_t)(const FunctionData &bind_data, idx_t col_idx);
@@ -261,6 +265,8 @@ public:
 	table_function_get_bind_info_t get_bind_info;
 	//! (Optional) the table a bound call scans, e.g. for a scan of a catalog table
 	table_function_get_table_entry_t get_table_entry;
+	//! (Optional) the sets of columns the scan has at most one row per value of, e.g. keys of a data lake table
+	table_function_get_unique_columns_t get_unique_columns;
 	//! (Optional) pushes down projection expressions like len() in "SELECT len(str)" or
 	//! casts like "col as UINTEGER" in "SELECT col::UINTEGER" to scanner.
 	//! Returns true if pushdown was successful

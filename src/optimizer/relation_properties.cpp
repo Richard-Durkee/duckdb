@@ -1,5 +1,7 @@
 #include "duckdb/optimizer/relation_properties.hpp"
 
+#include <algorithm>
+
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/function/cast/cast_function_set.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
@@ -143,9 +145,8 @@ bool RelationProperties::IsDistinctOn(LogicalOperator &op, const column_binding_
 	return false;
 }
 
-bool RelationProperties::HasAtMostOneMatch(LogicalOperator &input, const vector<JoinCondition> &conditions,
-                                           idx_t input_index) {
-	D_ASSERT(input_index < 2);
+column_binding_set_t RelationProperties::GetEquatedKeys(const vector<JoinCondition> &conditions, idx_t input_index,
+                                                        bool identical_values) {
 	column_binding_set_t keys;
 	for (auto &condition : conditions) {
 		if (!condition.IsComparison() || (condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL &&
@@ -156,6 +157,14 @@ bool RelationProperties::HasAtMostOneMatch(LogicalOperator &input, const vector<
 		if (key.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
 		    key.Cast<BoundColumnRefExpression>().Depth() != 0) {
 			continue;
+		}
+		if (identical_values) {
+			// equal values must be the same value: not for a collation or a floating point number (0.0 = -0.0)
+			auto &type = key.GetReturnType();
+			if (!type.IsIntegral() &&
+			    !(type.id() == LogicalTypeId::VARCHAR && StringType::GetCollation(type).empty())) {
+				continue;
+			}
 		}
 		auto &other = input_index == 0 ? condition.GetRHS() : condition.GetLHS();
 		// The compared value must be fixed for a row of the other input, not vary per candidate match.
@@ -171,8 +180,49 @@ bool RelationProperties::HasAtMostOneMatch(LogicalOperator &input, const vector<
 			keys.insert(key.Cast<BoundColumnRefExpression>().Binding());
 		}
 	}
+	return keys;
+}
+
+bool RelationProperties::HasAtMostOneMatch(LogicalOperator &input, const vector<JoinCondition> &conditions,
+                                           idx_t input_index) {
+	D_ASSERT(input_index < 2);
+	auto keys = GetEquatedKeys(conditions, input_index, false);
 	// Other ON predicates can only remove matches, including unsupported additional equalities.
 	return !keys.empty() && IsDistinctOnProjectedKeys(input, std::move(keys));
+}
+
+//! The unique sets of an INNER join with a unique set U of the kept input whose columns are equated with values of
+//! the other input: a unique set V of the other input fixes those values, so (U without them) plus V is unique too
+void RelationProperties::AddKeyDeterminedUniqueSets(const LogicalComparisonJoin &join, idx_t kept_side,
+                                                    const vector<column_binding_set_t> &kept_sets,
+                                                    const vector<column_binding_set_t> &key_sets,
+                                                    vector<column_binding_set_t> &result) {
+	if (kept_sets.empty() || key_sets.empty()) {
+		return;
+	}
+	auto equated = GetEquatedKeys(join.conditions, kept_side, true);
+	if (equated.empty()) {
+		return;
+	}
+	for (auto &kept_set : kept_sets) {
+		column_binding_set_t rest;
+		bool determined = false;
+		for (auto &binding : kept_set) {
+			if (equated.find(binding) != equated.end()) {
+				determined = true;
+			} else {
+				rest.insert(binding);
+			}
+		}
+		if (!determined) {
+			continue;
+		}
+		for (auto &key_set : key_sets) {
+			auto combined = rest;
+			combined.insert(key_set.begin(), key_set.end());
+			result.push_back(std::move(combined));
+		}
+	}
 }
 
 vector<column_binding_set_t> RelationProperties::ComputeJoinUniqueSets(LogicalComparisonJoin &join) {
@@ -193,6 +243,9 @@ vector<column_binding_set_t> RelationProperties::ComputeJoinUniqueSets(LogicalCo
 			auto &right_sets = GetUniqueSets(*join.children[1]);
 			result.insert(result.end(), right_sets.begin(), right_sets.end());
 		}
+		// a key of one input also fixes the row of the other input if the join keys are columns of its unique sets
+		AddKeyDeterminedUniqueSets(join, 0, GetUniqueSets(*join.children[0]), GetUniqueSets(*join.children[1]), result);
+		AddKeyDeterminedUniqueSets(join, 1, GetUniqueSets(*join.children[1]), GetUniqueSets(*join.children[0]), result);
 		if (result.size() > MAX_UNIQUE_SETS) {
 			// this is the only place where the number of unique sets grows: bound it, so that a chain of key joins
 			// does not accumulate them. Dropping a unique set only loses a proof
@@ -221,11 +274,41 @@ const vector<column_binding_set_t> &RelationProperties::GetUniqueSets(LogicalOpe
 }
 
 vector<column_binding_set_t> RelationProperties::ComputeScanUniqueSets(LogicalGet &get) {
-	// the PRIMARY KEY / UNIQUE NOT NULL constraints of a scanned table, if all of their columns are scanned
+	// the PRIMARY KEY / UNIQUE NOT NULL constraints of a scanned table, or the unique columns that the scan function
+	// reports, if all of their columns are scanned
 	vector<column_binding_set_t> result;
 	// Table-in/out functions need not preserve the multiplicity of their input keys.
+	if (!get.children.empty() || get.GetColumnIds().empty()) {
+		return result;
+	}
 	auto table = get.GetTable();
-	if (!table || !table->IsDuckTable() || !get.children.empty() || get.GetColumnIds().empty()) {
+	if (!table && get.function.get_unique_columns) {
+		auto unique_columns = get.function.get_unique_columns(get.bind_data.get());
+		for (auto &columns : unique_columns) {
+			column_binding_set_t key;
+			for (auto &column : columns) {
+				auto entry = std::find(get.names.begin(), get.names.end(), column);
+				if (entry == get.names.end()) {
+					break;
+				}
+				auto column_id = NumericCast<idx_t>(entry - get.names.begin());
+				for (auto &binding : get.GetColumnBindings()) {
+					auto &column_index = get.GetColumnIndex(binding);
+					if (column_index.HasPrimaryIndex() && !column_index.HasChildren() &&
+					    !column_index.IsVirtualColumn() && column_index.GetPrimaryIndex() == column_id) {
+						key.insert(binding);
+						break;
+					}
+				}
+			}
+			// a key with a column that is not scanned proves nothing
+			if (!key.empty() && key.size() == columns.size()) {
+				result.push_back(std::move(key));
+			}
+		}
+		return result;
+	}
+	if (!table || !table->IsDuckTable()) {
 		return result;
 	}
 	unordered_map<idx_t, ColumnBinding> column_bindings;

@@ -383,7 +383,7 @@ void Optimizer::RunBuiltInOptimizers() {
 	// removes duplicate eliminations (DISTINCT, GROUP BY without aggregates) over an input that is already distinct
 	RunOptimizer(OptimizerType::REDUNDANT_DISTINCT, [&]() {
 		RemoveRedundantDistinct remove_redundant_distinct;
-		remove_redundant_distinct.VisitOperator(plan);
+		remove_redundant_distinct.Optimize(plan);
 	});
 
 	// removes the outer joins that can be removed before the join order is chosen, so that the join order sees the
@@ -413,6 +413,13 @@ void Optimizer::RunBuiltInOptimizers() {
 	RunOptimizer(OptimizerType::PARTIAL_AGGREGATE_PUSHDOWN, [&]() {
 		PartialAggregatePushdown partial_aggregate_pushdown(*this);
 		partial_aggregate_pushdown.VisitOperator(plan);
+	});
+
+	// the aggregate that combines the states of a pre-aggregation only passes them on if its input has one row per
+	// group
+	RunOptimizer(OptimizerType::REDUNDANT_DISTINCT, [&]() {
+		RemoveRedundantDistinct remove_redundant_distinct;
+		remove_redundant_distinct.Optimize(plan);
 	});
 
 	// Rewrites f(CASE WHEN c THEN x END) -> f(x) FILTER (WHERE c). Runs after the rewrites that match aggregates

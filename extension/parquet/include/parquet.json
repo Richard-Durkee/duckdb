@@ -155,6 +155,12 @@
         "type": "ParquetInt96AsOption",
         "default": "ParquetInt96AsOption::TIMESTAMP",
         "property": "parquet_options.int96_as"
+      },
+      {
+        "id": 111,
+        "name": "unique_columns",
+        "type": "vector<string>",
+        "property": "parquet_options.unique_columns"
       }
     ],
     "pointer_type": "none"

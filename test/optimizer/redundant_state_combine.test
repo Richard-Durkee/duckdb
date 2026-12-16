@@ -1,0 +1,172 @@
+# name: test/optimizer/redundant_state_combine.test
+# description: The aggregate that combines the states of a pre-aggregation is removed when its input has one row per group
+# group: [optimizer]
+
+# A GROUP BY over a join with a large table is split in two: the large table is aggregated first (by the join key and
+# the group columns of that table), and the states are combined above the join (combine_aggr). If the group columns of
+# the small table contain a unique key, the join output has at most one row per group, and the aggregate above the join
+# only passes the rows on.
+# dim: PRIMARY KEY sk, UNIQUE NOT NULL id; dim_dup: two rows share an id and a name; dim_nullable: UNIQUE id, may be NULL
+require vector_size 2048
+
+statement ok
+CREATE TABLE dim(sk INTEGER PRIMARY KEY, id VARCHAR NOT NULL UNIQUE, name VARCHAR, grp VARCHAR);
+
+statement ok
+INSERT INTO dim SELECT i, 'id' || i, 'name' || (i % 10), 'grp' || (i % 7) FROM range(1000) t(i);
+
+statement ok
+CREATE TABLE dim_dup(sk INTEGER PRIMARY KEY, id VARCHAR, name VARCHAR);
+
+statement ok
+INSERT INTO dim_dup SELECT i, 'id' || (i // 2), 'name' || ((i // 2) % 10) FROM range(1000) t(i);
+
+statement ok
+CREATE TABLE dim_nullable(sk INTEGER PRIMARY KEY, id VARCHAR UNIQUE, name VARCHAR);
+
+statement ok
+INSERT INTO dim_nullable SELECT i, CASE WHEN i % 100 = 0 THEN NULL ELSE 'id' || i END, 'name' || (i % 10) FROM range(1000) t(i);
+
+statement ok
+CREATE TABLE fact(sk INTEGER, y INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO fact SELECT i % 1000, 2000 + i % 3, i % 101 FROM range(100000) t(i);
+
+statement ok
+ANALYZE;
+
+# the expected results come from plans without the pre-aggregation
+statement ok
+SET disabled_optimizers = 'partial_aggregate_pushdown';
+
+statement ok
+CREATE TABLE expected_unique AS
+SELECT id, name, y, sum(v) AS s, count(*) AS c, avg(v) AS a FROM fact JOIN dim USING (sk) GROUP BY id, name, y;
+
+statement ok
+CREATE TABLE expected_three AS
+SELECT id, name, grp, y, min(v) AS lo, max(v) AS hi FROM fact JOIN dim USING (sk) GROUP BY id, name, grp, y;
+
+statement ok
+CREATE TABLE expected_no_key AS
+SELECT name, grp, y, sum(v) AS s FROM fact JOIN dim USING (sk) GROUP BY name, grp, y;
+
+statement ok
+CREATE TABLE expected_dup AS
+SELECT id, name, y, sum(v) AS s, count(*) AS c FROM fact JOIN dim_dup USING (sk) GROUP BY id, name, y;
+
+statement ok
+CREATE TABLE expected_nullable AS
+SELECT id, name, y, sum(v) AS s, count(*) AS c FROM fact JOIN dim_nullable USING (sk) GROUP BY id, name, y;
+
+statement ok
+RESET disabled_optimizers;
+
+statement ok
+SET explain_output = 'optimized_only';
+
+# ---------------------------------------------------------------------------------------------------------------
+# 1. a unique key among the groups: the aggregate above the join is removed, one aggregate is left
+# ---------------------------------------------------------------------------------------------------------------
+
+query II
+EXPLAIN SELECT id, name, y, sum(v), count(*), avg(v) FROM fact JOIN dim USING (sk) GROUP BY id, name, y;
+----
+logical_opt	<!REGEX>:(?s).*combine_aggr.*
+
+# the aggregate of the fact table is still there: it exports the states that are finalized above the join
+query II
+EXPLAIN SELECT id, name, y, sum(v), count(*), avg(v) FROM fact JOIN dim USING (sk) GROUP BY id, name, y;
+----
+logical_opt	<REGEX>:(?s).*EXPORT_STATE.*
+
+query I
+SELECT count(*) FROM (
+	SELECT id, name, y, sum(v) AS s, count(*) AS c, avg(v) AS a FROM fact JOIN dim USING (sk) GROUP BY id, name, y
+) r JOIN expected_unique e USING (id, name, y) WHERE r.s = e.s AND r.c = e.c AND r.a = e.a;
+----
+3000
+
+# the groups in another order, with another column in between, and other aggregates
+query II
+EXPLAIN SELECT y, name, grp, id, min(v), max(v) FROM fact JOIN dim USING (sk) GROUP BY y, name, grp, id;
+----
+logical_opt	<!REGEX>:(?s).*combine_aggr.*
+
+query I
+SELECT count(*) FROM (
+	SELECT id, name, grp, y, min(v) AS lo, max(v) AS hi FROM fact JOIN dim USING (sk) GROUP BY y, name, grp, id
+) r JOIN expected_three e USING (id, name, grp, y) WHERE r.lo = e.lo AND r.hi = e.hi;
+----
+3000
+
+# the rows above the aggregate are read as before: here by a window over the groups
+query I
+SELECT sum(rn) FROM (
+	SELECT row_number() OVER (PARTITION BY y ORDER BY s, id) AS rn
+	FROM (SELECT id, name, y, sum(v) AS s FROM fact JOIN dim USING (sk) GROUP BY id, name, y)
+);
+----
+1501500
+
+# ---------------------------------------------------------------------------------------------------------------
+# 2. no unique key among the groups: the groups of different rows merge, the aggregate stays
+# ---------------------------------------------------------------------------------------------------------------
+
+# the groups are no key
+query II
+EXPLAIN SELECT name, grp, y, sum(v) FROM fact JOIN dim USING (sk) GROUP BY name, grp, y;
+----
+logical_opt	<REGEX>:(?s).*combine_aggr.*
+
+query I
+SELECT count(*) FROM (SELECT name, grp, y, sum(v) AS s FROM fact JOIN dim USING (sk) GROUP BY name, grp, y) r
+JOIN expected_no_key e USING (name, grp, y) WHERE r.s = e.s;
+----
+210
+
+# the id is shared by two rows of the small table
+query II
+EXPLAIN SELECT id, name, y, sum(v), count(*) FROM fact JOIN dim_dup USING (sk) GROUP BY id, name, y;
+----
+logical_opt	<REGEX>:(?s).*combine_aggr.*
+
+query I
+SELECT count(*) FROM (SELECT id, name, y, sum(v) AS s, count(*) AS c FROM fact JOIN dim_dup USING (sk) GROUP BY id, name, y) r
+JOIN expected_dup e USING (id, name, y) WHERE r.s = e.s AND r.c = e.c;
+----
+1500
+
+# a UNIQUE column that may be NULL is no key: the rows with a NULL id merge
+query II
+EXPLAIN SELECT id, name, y, sum(v), count(*) FROM fact JOIN dim_nullable USING (sk) GROUP BY id, name, y;
+----
+logical_opt	<REGEX>:(?s).*combine_aggr.*
+
+query I
+SELECT count(*) FROM (SELECT id, name, y, sum(v) AS s, count(*) AS c FROM fact JOIN dim_nullable USING (sk) GROUP BY id, name, y) r
+JOIN expected_nullable e ON r.id IS NOT DISTINCT FROM e.id AND r.name = e.name AND r.y = e.y WHERE r.s = e.s AND r.c = e.c;
+----
+2973
+
+# ---------------------------------------------------------------------------------------------------------------
+# 3. join keys whose equal values are not the same value: a floating point number (0.0 = -0.0)
+# ---------------------------------------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE dim_double(sk DOUBLE PRIMARY KEY, id VARCHAR UNIQUE NOT NULL, name VARCHAR);
+
+statement ok
+INSERT INTO dim_double SELECT i, 'id' || i, 'name' || (i % 10) FROM range(1000) t(i);
+
+statement ok
+CREATE TABLE fact_double AS SELECT sk::DOUBLE AS sk, y, v FROM fact;
+
+statement ok
+ANALYZE;
+
+query II
+EXPLAIN SELECT id, name, y, sum(v), count(*) FROM fact_double JOIN dim_double USING (sk) GROUP BY id, name, y;
+----
+logical_opt	<REGEX>:(?s).*combine_aggr.*

@@ -90,6 +90,7 @@ void ParquetOptionsSerialization::Serialize(Serializer &serializer) const {
 	serializer.WritePropertyWithDefault<ParquetPrefetchStrategyOption>(108, "prefetch_strategy", parquet_options.prefetch_strategy, ParquetPrefetchStrategyOption::AUTO);
 	serializer.WritePropertyWithDefault<StringColumnReader::Utf8ValidationOption>(109, "utf8_validation", parquet_options.utf8_validation_option, StringColumnReader::Utf8ValidationOption::STRICT_UTF8);
 	serializer.WritePropertyWithDefault<ParquetInt96AsOption>(110, "int96_as", parquet_options.int96_as, ParquetInt96AsOption::TIMESTAMP);
+	serializer.WritePropertyWithDefault<vector<string>>(111, "unique_columns", parquet_options.unique_columns);
 }
 
 ParquetOptionsSerialization ParquetOptionsSerialization::Deserialize(Deserializer &deserializer) {
@@ -105,6 +106,7 @@ ParquetOptionsSerialization ParquetOptionsSerialization::Deserialize(Deserialize
 	deserializer.ReadPropertyWithExplicitDefault<ParquetPrefetchStrategyOption>(108, "prefetch_strategy", result.parquet_options.prefetch_strategy, ParquetPrefetchStrategyOption::AUTO);
 	deserializer.ReadPropertyWithExplicitDefault<StringColumnReader::Utf8ValidationOption>(109, "utf8_validation", result.parquet_options.utf8_validation_option, StringColumnReader::Utf8ValidationOption::STRICT_UTF8);
 	deserializer.ReadPropertyWithExplicitDefault<ParquetInt96AsOption>(110, "int96_as", result.parquet_options.int96_as, ParquetInt96AsOption::TIMESTAMP);
+	deserializer.ReadPropertyWithDefault<vector<string>>(111, "unique_columns", result.parquet_options.unique_columns);
 	return result;
 }
 
