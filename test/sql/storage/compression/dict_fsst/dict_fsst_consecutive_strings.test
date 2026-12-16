@@ -1,0 +1,117 @@
+# name: test/sql/storage/compression/dict_fsst/dict_fsst_consecutive_strings.test
+# description: Strings that are stored back to back are decoded as one stream, and have to be split at the right places
+# group: [dict_fsst]
+
+require vector_size 2048
+
+# smaller blocks store the long strings without FSST
+require block_size 262144
+
+load {TEST_DIR}/dict_fsst_consecutive_strings.db readwrite v2.0.0
+
+statement ok
+SET force_compression='DICT_FSST'
+
+# unique: every string differs, without NULLs, so there is no dictionary (FSST_ONLY)
+# repeated: every string occurs four times, with NULLs and empty strings (DICT_FSST)
+# The strings mix common text with rare bytes (which are escaped, also as the first or last byte of a string),
+# multi-byte characters, and strings that are too long to be decoded together with others
+statement ok
+CREATE MACRO make_string(i) AS CASE
+	WHEN i % 1000 = 7 THEN i::VARCHAR || repeat(chr(33 + (i // 1000 % 90)::INTEGER) || md5(i::VARCHAR), 400)
+	WHEN i % 11 = 0 THEN chr(161 + (i * 7919 % 5000)::INTEGER) || i::VARCHAR
+	WHEN i % 11 = 1 THEN i::VARCHAR || chr(1 + (i * 7919 % 30)::INTEGER)
+	WHEN i % 11 = 2 THEN i::VARCHAR
+	WHEN i % 11 = 3 THEN chr(161 + (i % 5000)::INTEGER) || chr(161 + (i // 5000)::INTEGER)
+	ELSE 'https://example.com/special/requests/' || i || '/accounts' END
+
+statement ok
+CREATE TABLE unique_strings AS SELECT i, make_string(i) AS v FROM range(30000) t(i)
+
+statement ok
+CREATE TABLE repeated_strings AS
+SELECT i, CASE WHEN i % 13 = 0 THEN NULL WHEN i % 17 = 0 THEN '' ELSE make_string(i % 7500) END AS v FROM range(30000) t(i)
+
+# every string can be inlined
+statement ok
+CREATE MACRO make_short_string(i) AS 'key=' || chr(65 + (i % 26)::INTEGER) || lpad((i % 9999)::VARCHAR, 4, '0') || chr(1 + (i % 5000 % 30)::INTEGER)
+
+statement ok
+CREATE TABLE unique_inlined_strings AS SELECT i, make_short_string(i) AS v FROM range(120000) t(i)
+
+statement ok
+CREATE TABLE repeated_inlined_strings AS
+SELECT i, CASE WHEN i % 13 = 0 THEN NULL ELSE 'abcde' || lpad((i % 30000)::VARCHAR, 5, '0') END AS v FROM range(120000) t(i)
+
+# the child rows of many lists or arrays are scanned at once, which is more than fits in a vector
+statement ok
+CREATE TABLE list_strings AS SELECT i, [make_string(i * 20 + x) FOR x IN range(20)] AS v FROM range(6000) t(i)
+
+statement ok
+CREATE TABLE array_strings AS
+SELECT i, array_value(make_string(i * 3), make_string(i * 3 + 1), make_string(i * 3 + 2)) AS v FROM range(10000) t(i)
+
+statement ok
+CHECKPOINT
+
+restart
+
+foreach table_name,mode unique_strings,FSST_ONLY repeated_strings,DICT_FSST unique_inlined_strings,FSST_ONLY repeated_inlined_strings,DICT_FSST list_strings,FSST_ONLY array_strings,FSST_ONLY
+
+query I
+SELECT count(*) > 0
+FROM pragma_storage_info('{table_name}', include_segment_info=true)
+WHERE segment_type = 'VARCHAR' AND compression = 'DICT_FSST' AND segment_info LIKE '{mode}:%'
+----
+true
+
+endloop
+
+query I
+SELECT count(*) FROM list_strings WHERE v IS DISTINCT FROM [make_string(i * 20 + x) FOR x IN range(20)]
+----
+0
+
+query I
+SELECT count(*) FROM array_strings
+WHERE v IS DISTINCT FROM array_value(make_string(i * 3), make_string(i * 3 + 1), make_string(i * 3 + 2))
+----
+0
+
+query I
+SELECT count(*) FROM unique_strings WHERE v IS DISTINCT FROM make_string(i)
+----
+0
+
+query I
+SELECT count(*) FROM repeated_strings
+WHERE v IS DISTINCT FROM CASE WHEN i % 13 = 0 THEN NULL WHEN i % 17 = 0 THEN '' ELSE make_string(i % 7500) END
+----
+0
+
+query I
+SELECT count(*) FROM unique_inlined_strings WHERE v IS DISTINCT FROM make_short_string(i)
+----
+0
+
+query I
+SELECT count(*) FROM repeated_inlined_strings
+WHERE v IS DISTINCT FROM CASE WHEN i % 13 = 0 THEN NULL ELSE 'abcde' || lpad((i % 30000)::VARCHAR, 5, '0') END
+----
+0
+
+# consecutive rows that do not start at the first row of a vector, and rows that are not consecutive
+foreach condition i//1100=5 i//3=3000 i>=29990 i%3=0 i%500=7
+
+query I
+SELECT count(*) FROM unique_strings WHERE {condition} AND v IS DISTINCT FROM make_string(i)
+----
+0
+
+query II
+SELECT (SELECT count(v) FROM unique_strings WHERE {condition}) = (SELECT count(*) FROM range(30000) t(i) WHERE {condition}),
+       (SELECT sum(hash(v)) FROM unique_strings WHERE {condition}) = (SELECT sum(hash(make_string(i))) FROM range(30000) t(i) WHERE {condition})
+----
+true	true
+
+endloop
