@@ -1,0 +1,105 @@
+# name: test/sql/function/array/array_fold_special.test
+# description: NaN, infinity, overflow and odd lengths in the array and list distance functions
+# group: [array]
+
+statement ok
+PRAGMA enable_verification
+
+foreach type FLOAT DOUBLE
+
+# lengths around the partial sum width (16) and the cosine threshold (64)
+foreach size 1 15 16 17 33 37 63 64 65 100
+
+statement ok
+CREATE OR REPLACE TABLE t AS
+SELECT list_transform(range({size}), lambda j: (j * 7) % 11 - 5)::{type}[{size}] AS a,
+       list_transform(range({size}), lambda j: (j * 5) % 13 - 6)::{type}[{size}] AS b,
+       list_transform(range({size}), lambda j: (j * 7) % 11 - 5)::{type}[] AS la,
+       list_transform(range({size}), lambda j: (j * 5) % 13 - 6)::{type}[] AS lb;
+
+# the list and array functions share the kernels
+query IIIII
+SELECT array_inner_product(a, b) = list_inner_product(la, lb),
+       array_negative_inner_product(a, b) = list_negative_inner_product(la, lb),
+       array_distance(a, b) = list_distance(la, lb),
+       array_cosine_similarity(a, b) IS NOT DISTINCT FROM list_cosine_similarity(la, lb),
+       array_cosine_distance(a, b) IS NOT DISTINCT FROM list_cosine_distance(la, lb)
+FROM t;
+----
+true	true	true	true	true
+
+# small integers are summed exactly in any order
+query IIII
+SELECT array_inner_product(a, b) = list_sum(list_transform(range({size}), lambda j: la[j + 1]::DOUBLE * lb[j + 1])),
+       array_distance(a, b) = sqrt(list_sum(list_transform(range({size}), lambda j: (la[j + 1]::DOUBLE - lb[j + 1]) ** 2)))::{type},
+       abs(array_cosine_similarity(a, a) - 1) < 1e-6,
+       abs(array_cosine_similarity(a, b) - (
+               list_sum(list_transform(range({size}), lambda j: la[j + 1]::DOUBLE * lb[j + 1])) /
+               sqrt(list_sum(list_transform(range({size}), lambda j: la[j + 1]::DOUBLE ** 2)) *
+                    list_sum(list_transform(range({size}), lambda j: lb[j + 1]::DOUBLE ** 2))))) < 1e-6
+FROM t;
+----
+true	true	true	true
+
+endloop
+
+# a special value in the first and last partial sum and in the remainder
+foreach pos 1 16 17 64 65 69
+
+statement ok
+CREATE OR REPLACE TABLE s AS
+SELECT list_transform(range(69), lambda j: CASE WHEN j + 1 = {pos} THEN 'nan'::{type} ELSE 1 END)::{type}[69] AS n,
+       list_transform(range(69), lambda j: CASE WHEN j + 1 = {pos} THEN 'inf'::{type} ELSE 1 END)::{type}[69] AS i,
+       list_transform(range(69), lambda j: CASE WHEN j + 1 = {pos} THEN '-inf'::{type} ELSE 1 END)::{type}[69] AS m,
+       list_transform(range(69), lambda j: 2)::{type}[69] AS v;
+
+query IIII
+SELECT array_inner_product(n, v), array_distance(n, v), array_cosine_similarity(n, v), array_cosine_distance(n, v)
+FROM s;
+----
+nan	nan	nan	nan
+
+query IIIIII
+SELECT array_inner_product(i, v), array_inner_product(m, v), array_distance(i, v), array_distance(i, i),
+       array_cosine_similarity(i, v), array_inner_product(i, m)
+FROM s;
+----
+inf	-inf	inf	nan	nan	-inf
+
+query III
+SELECT list_inner_product(n::{type}[], v::{type}[]), list_distance(i::{type}[], v::{type}[]),
+       list_cosine_similarity(i::{type}[], v::{type}[])
+FROM s;
+----
+nan	inf	nan
+
+endloop
+
+# the same for lengths below the partial sum width and below the cosine threshold
+foreach size 7 23
+
+query IIII
+SELECT array_inner_product(n, v), array_distance(n, v), array_cosine_similarity(n, v), array_cosine_distance(n, v)
+FROM (SELECT list_transform(range({size}), lambda j: CASE WHEN j = 2 THEN 'nan'::{type} ELSE 1 END)::{type}[{size}] AS n,
+             list_transform(range({size}), lambda j: 2)::{type}[{size}] AS v);
+----
+nan	nan	nan	nan
+
+query III
+SELECT array_inner_product(i, v), array_distance(i, v), array_cosine_similarity(i, v)
+FROM (SELECT list_transform(range({size}), lambda j: CASE WHEN j = 2 THEN 'inf'::{type} ELSE 1 END)::{type}[{size}] AS i,
+             list_transform(range({size}), lambda j: 2)::{type}[{size}] AS v);
+----
+inf	inf	nan
+
+endloop
+
+endloop
+
+# the sums of squares overflow a FLOAT, so cosine similarity scales the vectors first
+query III
+SELECT round(array_cosine_similarity(a, a), 5), round(array_cosine_similarity(a, list_transform(a::FLOAT[], lambda x: -x)::FLOAT[69]), 5),
+       array_distance(a, list_transform(a::FLOAT[], lambda x: -x)::FLOAT[69])
+FROM (SELECT list_transform(range(69), lambda j: 1e30)::FLOAT[69] AS a);
+----
+1.0	-1.0	inf
