@@ -462,11 +462,16 @@ public:
 		                BufferManager::GetBufferManager(context).GetMaxMemory());
 	}
 
-	//! Index the long chains of one external round. A round may exceed the reservation, as it holds at least one
-	//! partition, so the index is only refused when it is large relative to the memory limit
+	//! The interval index is optional and stays allocated while the rest of the query runs, so it is only built
+	//! while it is small relative to the memory limit
+	idx_t GetMaxIntervalIndexMemory(idx_t divisor) const {
+		return BufferManager::GetBufferManager(context).GetMaxMemory() / divisor;
+	}
+
+	//! Index the long chains of one external round
 	void BuildExternalIntervalIndex() {
 		const auto size = hash_table->GetIntervalIndexSize();
-		if (size > 0 && size <= BufferManager::GetBufferManager(context).GetMaxMemory() / 4) {
+		if (size > 0 && size <= GetMaxIntervalIndexMemory(8)) {
 			hash_table->BuildIntervalIndex();
 		}
 	}
@@ -1228,7 +1233,8 @@ private:
 			const auto requested_size = sink.total_size + interval_index_size;
 			sink.temporary_memory_state->SetRemainingSizeAndUpdateReservation(sink.context.GetContext(),
 			                                                                  requested_size);
-			if (sink.GetMaxInMemoryHTSize() >= requested_size) {
+			// the hash table and the index together may use a quarter of the memory limit
+			if (requested_size <= sink.GetMaxIntervalIndexMemory(4) && sink.GetMaxInMemoryHTSize() >= requested_size) {
 				ht.BuildIntervalIndex();
 			}
 			sink.UpdateInMemoryBuildSize(sink.total_size + ht.GetBuiltIntervalIndexSize());

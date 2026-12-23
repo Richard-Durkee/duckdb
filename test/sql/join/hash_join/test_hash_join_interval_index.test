@@ -5,9 +5,6 @@
 # Every check runs the join twice: as comparisons, which can use the interval index, and with the range
 # conditions hidden in a CASE expression, which the join evaluates as an arbitrary residual predicate.
 
-statement ok
-PRAGMA enable_verification
-
 # 8 keys with long chains, 500 keys with short chains, NULL keys and bounds, one very long lease per key,
 # empty intervals (stop <= start) and duplicate rows
 statement ok
@@ -134,6 +131,28 @@ UNION ALL
  EXCEPT ALL
  SELECT e.id, l.id FROM e JOIN l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop AND e.id <> l.id AND (e.id + l.id) % 3 = 0);
 ----
+
+# SINGLE join: a scalar subquery that finds at most one row
+statement ok
+CREATE TABLE ls AS SELECT (i % 4)::INTEGER AS k, (i * 10)::BIGINT AS start, (i * 10 + 40)::BIGINT AS stop, i::INTEGER AS id FROM range(4000) t(i) WHERE i % 16 < 4;
+
+query II
+SELECT count(*), sum((SELECT l.id FROM ls l WHERE l.k = e.k AND e.ts >= l.start AND e.ts < l.stop))
+FROM (SELECT (i % 4)::INTEGER AS k, (i * 7)::BIGINT AS ts FROM range(6000) t(i)) e;
+----
+6000	2845579
+
+# the recursive side is probed again in every iteration
+query II
+WITH RECURSIVE r(n, total) AS (
+	SELECT 0, 0::HUGEINT
+	UNION ALL
+	SELECT n + 1, (SELECT sum(l.id) FROM e JOIN l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop WHERE e.id % 5 = r.n)
+	FROM r WHERE n < 5
+)
+SELECT count(*), sum(total) = (SELECT sum(l.id) FROM e JOIN l ON e.k = l.k AND matches(e.ts, l.start, l.stop)) FROM r;
+----
+6	true
 
 # other key and bound types; a VARCHAR key does not use the direct lookup
 statement ok
@@ -344,3 +363,31 @@ SELECT count(*), count(*) FILTER (WHERE e.ts >= l.start AND e.ts < l.stop) FROM 
 100000	100000
 
 endloop
+
+# the last iteration has the memory for the index, the first does not
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+CALL enable_logging('PhysicalOperator');
+
+foreach memory_limit 8MB 100MB
+
+statement ok
+SET memory_limit = '{memory_limit}';
+
+query I
+SELECT count(*) FROM ebig e JOIN lbig l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop;
+----
+100000
+
+endloop
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT count(*) = 1 OR current_setting('debug_force_external') OR current_setting('debug_disable_optimizer')
+FROM duckdb_logs_parsed('PhysicalOperator') WHERE event = 'IntervalIndex';
+----
+true

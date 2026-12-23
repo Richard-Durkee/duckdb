@@ -48,6 +48,10 @@ static bool SupportsIntervalType(const LogicalType &type) {
 }
 
 bool JoinIntervalIndex::TryGetConditions(const vector<JoinCondition> &conditions, IntervalConditions &result) {
+	// the tag of an indexed chain head needs the upper bits of a 64-bit pointer
+	if (sizeof(data_ptr_t) < sizeof(uint64_t)) {
+		return false;
+	}
 	// pick the first lower bound, then the first upper bound of the same type
 	for (idx_t lower = 0; lower < conditions.size(); lower++) {
 		const auto lower_type = conditions[lower].GetComparisonType();

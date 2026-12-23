@@ -724,7 +724,7 @@ private:
 	//! Copying not allowed
 	JoinHashTable(const JoinHashTable &) = delete;
 
-	//! Upper bound on the size of the interval index of "count" rows, zero if the conditions do not allow one
+	//! Approximate size of the interval index of "count" rows, zero if the conditions do not allow one
 	idx_t EstimateIntervalIndexSize(idx_t count) const {
 		return has_interval_conditions ? JoinIntervalIndex::EstimateSize(interval_conditions, conditions, count) : 0;
 	}

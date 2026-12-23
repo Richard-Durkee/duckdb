@@ -53,7 +53,7 @@ public:
 
 	//! Returns false if the conditions do not contain a supported pair of range conditions
 	static bool TryGetConditions(const vector<JoinCondition> &conditions, IntervalConditions &result);
-	//! Upper bound on the memory used to index "count" rows
+	//! Approximate memory used to index "count" rows. Sorting a chain temporarily needs more.
 	static idx_t EstimateSize(const IntervalConditions &interval, const vector<JoinCondition> &conditions, idx_t count);
 	static unique_ptr<JoinIntervalIndex> Create(ClientContext &context, const IntervalConditions &interval,
 	                                            const vector<JoinCondition> &conditions);

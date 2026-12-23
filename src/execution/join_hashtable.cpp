@@ -1424,25 +1424,34 @@ void JoinHashTable::MarkFinalized() {
 }
 
 void JoinHashTable::BuildIntervalIndex() {
-	interval_index.reset();
-	if (GetIntervalIndexSize() == 0) {
+	// an index that exists was started before: its heads are tagged, so the chains must not be walked again
+	if (interval_index || GetIntervalIndexSize() == 0) {
 		return;
 	}
-	auto index = JoinIntervalIndex::Create(context, interval_conditions, conditions);
+	const uint64_t *slots;
+	idx_t slot_count;
+	uint64_t pointer_mask;
 	if (perfect_hash_table) {
 		if (perfect_hash_table->GetType() != PerfectHashJoinTable::Type::ROWS) {
 			return;
 		}
-		index->Build(perfect_hash_table->GetRowHeads(), NumericLimits<uint64_t>::Maximum(), *layout_ptr,
-		             pointer_offset);
+		const auto heads = perfect_hash_table->GetRowHeads();
+		slots = heads.data();
+		slot_count = heads.size();
+		pointer_mask = NumericLimits<uint64_t>::Maximum();
 	} else {
-		const array_ptr<const uint64_t> slots(reinterpret_cast<const uint64_t *>(hash_map.get()), capacity);
-		index->Build(slots, ht_entry_t::POINTER_MASK, *layout_ptr, pointer_offset);
+		slots = reinterpret_cast<const uint64_t *>(hash_map.get());
+		slot_count = capacity;
+		pointer_mask = ht_entry_t::POINTER_MASK;
 	}
-	DUCKDB_LOG(context, PhysicalOperatorLogType, op, "PhysicalHashJoin", "IntervalIndex",
-	           {{"chains", to_string(index->IndexedChains())}, {"rows", to_string(index->IndexedRows())}});
-	if (index->IndexedChains() > 0) {
-		interval_index = std::move(index);
+	// the table owns the index before any head is tagged, so a tagged head never outlives what it points to
+	interval_index = JoinIntervalIndex::Create(context, interval_conditions, conditions);
+	interval_index->Build(array_ptr<const uint64_t>(slots, slot_count), pointer_mask, *layout_ptr, pointer_offset);
+	DUCKDB_LOG(
+	    context, PhysicalOperatorLogType, op, "PhysicalHashJoin", "IntervalIndex",
+	    {{"chains", to_string(interval_index->IndexedChains())}, {"rows", to_string(interval_index->IndexedRows())}});
+	if (interval_index->IndexedChains() == 0) {
+		interval_index.reset();
 	}
 }
 
