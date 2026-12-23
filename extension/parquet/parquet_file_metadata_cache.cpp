@@ -6,6 +6,7 @@
 
 #include "duckdb/common/enums/cache_validation_mode.hpp"
 #include "duckdb/common/encryption_state.hpp"
+#include "duckdb/common/exception.hpp"
 #include "duckdb/storage/external_file_cache/external_file_cache.hpp"
 #include "duckdb/storage/external_file_cache/external_file_cache_util.hpp"
 #include "duckdb/storage/external_file_cache/caching_file_system.hpp"
@@ -17,6 +18,56 @@
 #include "parquet_crypto.hpp"
 
 namespace duckdb {
+
+//! A list is allocated in full before its elements are read, so a footer with a byte per declared element would
+//! otherwise get about a thousand bytes of memory per byte of the file. A column chunk, the largest element, takes less
+//! than that, and writers spend tens of bytes on each, which keeps their footers within this factor
+static constexpr idx_t METADATA_MEMORY_PER_FOOTER_BYTE = 128;
+//! Fixed allowance for small footers, for which the factor above leaves too little room
+static constexpr idx_t MINIMUM_METADATA_MEMORY = idx_t(64) * 1024 * 1024;
+
+struct ParquetMetadataAllocatorData : public PrivateAllocatorData {
+	ParquetMetadataAllocatorData(Allocator &parent, const string &file_path, idx_t footer_len)
+	    : parent(parent), file_path(file_path), footer_len(footer_len),
+	      remaining(MaxValue(MINIMUM_METADATA_MEMORY, footer_len * METADATA_MEMORY_PER_FOOTER_BYTE)) {
+	}
+
+	Allocator &parent;
+	const string file_path;
+	const idx_t footer_len;
+	idx_t remaining;
+};
+
+static data_ptr_t ParquetMetadataAllocate(PrivateAllocatorData *private_data, idx_t size) {
+	auto &data = private_data->Cast<ParquetMetadataAllocatorData>();
+	if (size > data.remaining) {
+		throw InvalidInputException("Failed to read Parquet file \"%s\": the footer of %llu bytes declares more "
+		                            "metadata than a footer of that size can hold",
+		                            data.file_path, data.footer_len);
+	}
+	data.remaining -= size;
+	return data.parent.AllocateData(size);
+}
+
+static void ParquetMetadataFree(PrivateAllocatorData *private_data, data_ptr_t pointer, idx_t size) {
+	private_data->Cast<ParquetMetadataAllocatorData>().parent.FreeData(pointer, size);
+}
+
+static data_ptr_t ParquetMetadataReallocate(PrivateAllocatorData *private_data, data_ptr_t pointer, idx_t old_size,
+                                            idx_t size) {
+	auto &data = private_data->Cast<ParquetMetadataAllocatorData>();
+	return data.parent.ReallocateData(pointer, old_size, size);
+}
+
+ParquetMetadata::ParquetMetadata(Allocator &parent_allocator, const string &file_path, idx_t footer_len)
+    : allocator(ParquetMetadataAllocate, ParquetMetadataFree, ParquetMetadataReallocate,
+                make_uniq<ParquetMetadataAllocatorData>(parent_allocator, file_path, footer_len)),
+      arena(allocator), file_metadata(arena) {
+}
+
+void ParquetMetadata::FinishLoading() {
+	allocator.GetPrivateData()->Cast<ParquetMetadataAllocatorData>().remaining = NumericLimits<idx_t>::Maximum();
+}
 
 ParquetFileMetadataCache::ParquetFileMetadataCache(unique_ptr<ParquetMetadata> metadata_p, CachingFileHandle &handle,
                                                    unique_ptr<GeoParquetFileMetadata> geo_metadata,

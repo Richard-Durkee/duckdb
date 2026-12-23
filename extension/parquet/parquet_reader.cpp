@@ -389,7 +389,7 @@ LoadMetadata(ClientContext &context, Allocator &allocator, CachingFileHandle &fi
 	    reinterpret_cast<duckdb_apache::thrift::protocol::TCompactProtocolT<ThriftFileTransport> &>(*file_proto);
 	SetThriftSizeLimits(compact_proto, footer_len);
 
-	auto metadata = make_uniq<ParquetMetadata>(Allocator::DefaultAllocator());
+	auto metadata = make_uniq<ParquetMetadata>(Allocator::DefaultAllocator(), file_handle.GetPath(), footer_len);
 	auto &file_metadata = metadata->file_metadata;
 	unique_ptr<FileCryptoMetaData> crypto_metadata;
 	string encryption_key_hash;
@@ -420,6 +420,7 @@ LoadMetadata(ClientContext &context, Allocator &allocator, CachingFileHandle &fi
 	} else {
 		file_metadata.read(file_proto.get());
 	}
+	metadata->FinishLoading();
 
 	if (file_metadata.num_rows < 0) {
 		throw InvalidInputException("Failed to read Parquet file \"%s\": has negative number of rows",

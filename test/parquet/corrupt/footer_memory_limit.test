@@ -1,0 +1,13 @@
+# name: test/parquet/corrupt/footer_memory_limit.test
+# description: Bound the memory that parsing a Parquet footer allocates by the size of the footer
+# group: [corrupt]
+
+require parquet
+
+require vector_size 2048
+
+# 150000 bytes that declare 150000 column chunks, which would take about a thousand times that in memory
+statement error
+SELECT * FROM read_parquet('{DATA_DIR}/parquet-testing/corrupt/footer_metadata_too_large.parquet');
+----
+declares more metadata than a footer of that size can hold

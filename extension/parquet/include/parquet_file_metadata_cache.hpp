@@ -33,10 +33,15 @@ enum class ParquetCacheValidity { VALID, INVALID, UNKNOWN };
 
 //! The Thrift file metadata together with the arena that backs all of its strings and vectors
 struct ParquetMetadata {
-	explicit ParquetMetadata(Allocator &allocator) : arena(allocator), file_metadata(arena) {
-	}
+	//! Until FinishLoading, allocations from 'arena' throw once they take more memory than a footer of 'footer_len'
+	//! bytes can plausibly need
+	ParquetMetadata(Allocator &parent_allocator, const string &file_path, idx_t footer_len);
+	//! Lifts the memory bound, once the footer has been read into 'file_metadata'
+	void FinishLoading();
 
-	//! Backs all strings and vectors of the Thrift structures - declared first as it must outlive them
+	//! Bounds the memory of 'arena' - declared first as it must outlive it
+	Allocator allocator;
+	//! Backs all strings and vectors of the Thrift structures - declared before them as it must outlive them
 	ArenaAllocator arena;
 	//! Parquet file metadata
 	duckdb_parquet::FileMetaData file_metadata;

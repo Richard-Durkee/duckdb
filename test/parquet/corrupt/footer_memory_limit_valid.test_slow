@@ -1,0 +1,23 @@
+# name: test/parquet/corrupt/footer_memory_limit_valid.test_slow
+# description: A valid Parquet file with a large footer stays within the footer memory limit
+# group: [corrupt]
+
+require parquet
+
+require vector_size 2048
+
+# A valid footer with 100000 column chunks takes more than the 64 MB that any footer may take, and is read
+statement ok
+COPY (
+	SELECT {a: t, b: t, c: t, d: t, e: t, f: t, g: t, h: t, i: t, j: t} AS s
+	FROM (
+		SELECT {a: NULL::BOOLEAN, b: NULL::BOOLEAN, c: NULL::BOOLEAN, d: NULL::BOOLEAN, e: NULL::BOOLEAN,
+		        f: NULL::BOOLEAN, g: NULL::BOOLEAN, h: NULL::BOOLEAN, i: NULL::BOOLEAN, j: NULL::BOOLEAN} AS t
+		FROM range(2048 * 1000)
+	)
+) TO '{TEMP_DIR}/wide_footer.parquet' (ROW_GROUP_SIZE 2048);
+
+query I
+SELECT count(*) >= 100000 FROM parquet_metadata('{TEMP_DIR}/wide_footer.parquet');
+----
+true
