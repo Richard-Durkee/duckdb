@@ -68,6 +68,8 @@ public:
 	virtual data_ptr_t Next(const IntervalChain &chain, const UnifiedVectorFormat &upper_keys, idx_t probe_idx,
 	                        idx_t &position) const = 0;
 
+	//! Memory held by the index
+	virtual idx_t SizeInBytes() const = 0;
 	idx_t IndexedChains() const {
 		return indexed_chains;
 	}

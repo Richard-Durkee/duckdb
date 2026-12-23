@@ -398,6 +398,16 @@ public:
 	//! Returns true if exact membership took over and released the buckets.
 	bool TryEnableExactMembershipLookup();
 	void MarkFinalized();
+	//! Memory needed to index the long chains of the finalized pointer table, zero if there are none to index
+	idx_t GetIntervalIndexSize() const {
+		return chains_longer_than_one.load(std::memory_order_relaxed) ? EstimateIntervalIndexSize(Count()) : 0;
+	}
+	//! Index long chains on the range conditions. Must run after all Finalize tasks and before probing
+	void BuildIntervalIndex();
+	//! Memory held by the interval index
+	idx_t GetBuiltIntervalIndexSize() const {
+		return interval_index ? interval_index->SizeInBytes() : 0;
+	}
 	//! Probe the HT with the given input chunk, resulting in the given result
 	void Probe(ScanStructure &scan_structure, DataChunk &keys, TupleDataChunkState &key_state, ProbeState &probe_state,
 	           optional_ptr<Vector> precomputed_hashes = nullptr);
@@ -714,7 +724,10 @@ private:
 	//! Copying not allowed
 	JoinHashTable(const JoinHashTable &) = delete;
 
-	void BuildIntervalIndex();
+	//! Upper bound on the size of the interval index of "count" rows, zero if the conditions do not allow one
+	idx_t EstimateIntervalIndexSize(idx_t count) const {
+		return has_interval_conditions ? JoinIntervalIndex::EstimateSize(interval_conditions, conditions, count) : 0;
+	}
 	void ProbeInternal(ScanStructure &scan_structure, DataChunk &keys, TupleDataChunkState &key_state,
 	                   ProbeState &probe_state, optional_ptr<Vector> precomputed_hashes);
 
@@ -791,13 +804,9 @@ public:
 		const auto capacity = NextPowerOfTwo(LossyNumericCast<idx_t>(static_cast<double>(count) * load_factor));
 		return MaxValue<idx_t>(capacity, MINIMUM_CAPACITY);
 	}
-	//! Size of the pointer table (in bytes), including the interval index if the conditions allow one
+	//! Size of the pointer table (in bytes)
 	idx_t PointerTableSize(idx_t count) const {
-		auto size = PointerTableCapacity(count) * sizeof(data_ptr_t);
-		if (has_interval_conditions) {
-			size += JoinIntervalIndex::EstimateSize(interval_conditions, conditions, count);
-		}
-		return size;
+		return PointerTableCapacity(count) * sizeof(data_ptr_t);
 	}
 
 	//! Choose a local probe filter before finalizing an in-memory join. A disjunctive scan filter can pass rows

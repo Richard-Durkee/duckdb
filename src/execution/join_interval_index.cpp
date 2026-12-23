@@ -1,5 +1,6 @@
 #include "duckdb/execution/join_interval_index.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/operator/comparison_operators.hpp"
 #include "pdqsort.h"
 #include "duckdb/common/types/row/tuple_data_layout.hpp"
@@ -80,8 +81,8 @@ bool JoinIntervalIndex::TryGetConditions(const vector<JoinCondition> &conditions
 idx_t JoinIntervalIndex::EstimateSize(const IntervalConditions &interval, const vector<JoinCondition> &conditions,
                                       idx_t count) {
 	const auto width = GetTypeIdSize(conditions[interval.lower].GetLHS().GetReturnType().InternalType());
-	// the index (row pointer, both bounds, upper levels of the tree) plus the buffer that sorts one chain
-	return count * 2 * (sizeof(data_ptr_t) + 3 * width);
+	// the row pointers, both bounds, the upper levels of the tree and one header per chain
+	return count * (sizeof(data_ptr_t) + 2 * width + width / 8 + 1 + sizeof(IntervalChain) / MIN_CHAIN_LENGTH);
 }
 
 template <class T>
@@ -211,13 +212,30 @@ public:
 		auto &allocator = BufferManager::GetBufferManager(context).GetBufferAllocator();
 
 		TaskExecutor executor(context);
+		arenas.reserve(task_count);
 		for (idx_t task_idx = 0; task_idx < task_count; task_idx++) {
 			arenas.push_back(make_uniq<ArenaAllocator>(allocator));
 			executor.ScheduleTask(make_uniq<BuildTask>(executor, *this, *arenas.back(), slots, pointer_mask, layout,
 			                                           pointer_offset, slot_count * task_idx / task_count,
 			                                           slot_count * (task_idx + 1) / task_count));
 		}
-		executor.WorkOnTasks();
+		try {
+			executor.WorkOnTasks();
+		} catch (std::exception &ex) {
+			// a head is only tagged once its chain is complete, so the chains indexed so far remain usable
+			// and the others are walked linearly
+			if (ErrorData(ex).Type() != ExceptionType::OUT_OF_MEMORY) {
+				throw;
+			}
+		}
+	}
+
+	idx_t SizeInBytes() const override {
+		idx_t result = 0;
+		for (auto &arena : arenas) {
+			result += arena->AllocationSize();
+		}
+		return result;
 	}
 
 	data_ptr_t Start(const IntervalChain &chain, const UnifiedVectorFormat &lower_keys,

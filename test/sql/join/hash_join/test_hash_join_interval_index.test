@@ -261,19 +261,59 @@ PRAGMA debug_force_external=false;
 statement ok
 PRAGMA disable_verification;
 
+# an external join, which indexes the chains of each round
 statement ok
-CREATE TABLE lbig AS SELECT (i % 20)::INTEGER AS k, ((i // 20) * 10)::BIGINT AS start, ((i // 20) * 10 + 10)::BIGINT AS stop FROM range(600000) t(i);
+CREATE TABLE lx AS SELECT (i % 3000)::INTEGER AS k, ((i // 3000) * 10)::BIGINT AS start, ((i // 3000) * 10 + 10)::BIGINT AS stop FROM range(600000) t(i);
 
 statement ok
-CREATE TABLE ebig AS SELECT (hash(i) % 20)::INTEGER AS k, (hash(i + 77) % 300000)::BIGINT AS ts FROM range(600000) t(i);
+CREATE TABLE ex AS SELECT (hash(i) % 3000)::INTEGER AS k, (hash(i + 77) % 2000)::BIGINT AS ts FROM range(700000) t(i);
 
 statement ok
 SET threads = 2;
 
 statement ok
-SET memory_limit = '40MB';
+CALL truncate_duckdb_logs();
+
+statement ok
+CALL enable_logging('PhysicalOperator');
+
+statement ok
+SET memory_limit = '24MB';
+
+query II
+SELECT count(*), count(*) FILTER (WHERE e.ts >= l.start AND e.ts < l.stop) FROM ex e JOIN lx l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop;
+----
+700000	700000
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT count(*) FILTER (WHERE event = 'Finalize' AND info['external'] = '1') > 0
+       AND count(*) FILTER (WHERE event = 'IntervalIndex') > 0
+       OR current_setting('debug_force_external') OR current_setting('debug_disable_optimizer')
+FROM duckdb_logs_parsed('PhysicalOperator') WHERE class = 'PhysicalHashJoin';
+----
+true
+
+statement ok
+CREATE TABLE lbig AS SELECT (i % 20)::INTEGER AS k, ((i // 20) * 10)::BIGINT AS start, ((i // 20) * 10 + 10)::BIGINT AS stop FROM range(100000) t(i);
+
+statement ok
+CREATE TABLE ebig AS SELECT (hash(i) % 20)::INTEGER AS k, (hash(i + 77) % 50000)::BIGINT AS ts FROM range(100000) t(i);
+
+statement ok
+SET threads = 2;
+
+# with too little memory for the index the join walks the chains instead, and still completes
+foreach memory_limit 8MB 16MB 100MB
+
+statement ok
+SET memory_limit = '{memory_limit}';
 
 query II
 SELECT count(*), count(*) FILTER (WHERE e.ts >= l.start AND e.ts < l.stop) FROM ebig e JOIN lbig l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop;
 ----
-600000	600000
+100000	100000
+
+endloop

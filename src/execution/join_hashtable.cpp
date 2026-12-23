@@ -1420,13 +1420,12 @@ void JoinHashTable::MarkFinalized() {
 	    GetPrefixRangeFilter(0)->IsPublished()) {
 		probe_filter_type = ProbeFilterType::NONE;
 	}
-	BuildIntervalIndex();
 	finalized = true;
 }
 
 void JoinHashTable::BuildIntervalIndex() {
 	interval_index.reset();
-	if (!has_interval_conditions || !chains_longer_than_one.load(std::memory_order_relaxed)) {
+	if (GetIntervalIndexSize() == 0) {
 		return;
 	}
 	auto index = JoinIntervalIndex::Create(context, interval_conditions, conditions);
@@ -3614,15 +3613,18 @@ bool JoinHashTable::PrepareExternalFinalize(const idx_t max_ht_size) {
 		}
 		partition_indices.push_back(partition_idx);
 		// Keep track of min partition size
-		const auto size =
-		    partitions[partition_idx]->SizeInBytes() + PointerTableSize(partitions[partition_idx]->Count());
+		const auto size = partitions[partition_idx]->SizeInBytes() +
+		                  PointerTableSize(partitions[partition_idx]->Count()) +
+		                  EstimateIntervalIndexSize(partitions[partition_idx]->Count());
 		min_partition_size = MinValue(min_partition_size, size);
 	}
 
 	// Sort partitions by size, from small to large
 	std::stable_sort(partition_indices.begin(), partition_indices.end(), [&](const idx_t &lhs, const idx_t &rhs) {
-		const auto lhs_size = partitions[lhs]->SizeInBytes() + PointerTableSize(partitions[lhs]->Count());
-		const auto rhs_size = partitions[rhs]->SizeInBytes() + PointerTableSize(partitions[rhs]->Count());
+		const auto lhs_size = partitions[lhs]->SizeInBytes() + PointerTableSize(partitions[lhs]->Count()) +
+		                      EstimateIntervalIndexSize(partitions[lhs]->Count());
+		const auto rhs_size = partitions[rhs]->SizeInBytes() + PointerTableSize(partitions[rhs]->Count()) +
+		                      EstimateIntervalIndexSize(partitions[rhs]->Count());
 		// We divide by min_partition_size, effectively rounding everything down to a multiple of min_partition_size
 		// Makes it so minor differences in partition sizes don't mess up the original order
 		// Retaining as much of the original order as possible reduces I/O (partition idx determines eviction queue idx)
@@ -3636,7 +3638,7 @@ bool JoinHashTable::PrepareExternalFinalize(const idx_t max_ht_size) {
 		D_ASSERT(!completed_partitions.RowIsValidUnsafe(partition_idx));
 		const auto incl_count = count + partitions[partition_idx]->Count();
 		const auto incl_data_size = data_size + partitions[partition_idx]->SizeInBytes();
-		const auto incl_ht_size = incl_data_size + PointerTableSize(incl_count);
+		const auto incl_ht_size = incl_data_size + PointerTableSize(incl_count) + EstimateIntervalIndexSize(incl_count);
 		if (count > 0 && incl_ht_size > max_ht_size) {
 			break; // Always add at least one partition
 		}

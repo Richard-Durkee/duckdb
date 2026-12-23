@@ -462,6 +462,15 @@ public:
 		                BufferManager::GetBufferManager(context).GetMaxMemory());
 	}
 
+	//! Index the long chains of one external round. A round may exceed the reservation, as it holds at least one
+	//! partition, so the index is only refused when it is large relative to the memory limit
+	void BuildExternalIntervalIndex() {
+		const auto size = hash_table->GetIntervalIndexSize();
+		if (size > 0 && size <= BufferManager::GetBufferManager(context).GetMaxMemory() / 4) {
+			hash_table->BuildIntervalIndex();
+		}
+	}
+
 	//! Whether we are doing an external + some sizes
 	bool external;
 	idx_t total_size;
@@ -1211,6 +1220,20 @@ private:
 			sink.UpdateInMemoryBuildSize(sink.total_size - bucket_size);
 		}
 
+		// The interval index is optional: without the memory for it, probes walk the chains instead
+		const auto interval_index_size = ht.GetIntervalIndexSize();
+		if (sink.external) {
+			sink.BuildExternalIntervalIndex();
+		} else if (interval_index_size > 0) {
+			const auto requested_size = sink.total_size + interval_index_size;
+			sink.temporary_memory_state->SetRemainingSizeAndUpdateReservation(sink.context.GetContext(),
+			                                                                  requested_size);
+			if (sink.GetMaxInMemoryHTSize() >= requested_size) {
+				ht.BuildIntervalIndex();
+			}
+			sink.UpdateInMemoryBuildSize(sink.total_size + ht.GetBuiltIntervalIndexSize());
+		}
+
 		// Both finalize paths finish writing the chains before reaching here,
 		// so dictionary emission is safe on either path
 		const auto dictionary_size = sink.hash_table->GetDictionaryReservationSize(
@@ -1938,6 +1961,7 @@ bool HashJoinGlobalSourceState::TryPrepareNextStage(HashJoinGlobalSinkState &sin
 	case HashJoinSourceStage::BUILD:
 		if (build_chunk_done == build_chunk_count) {
 			sink.hash_table->GetDataCollection().VerifyEverythingPinned();
+			sink.BuildExternalIntervalIndex();
 			sink.hash_table->MarkFinalized();
 			PrepareProbe(sink);
 			return true;
