@@ -522,15 +522,15 @@ JSONStructureNode &JSONStructureDescription::GetOrCreateChild(const char *key_pt
 
 JSONStructureNode &JSONStructureDescription::GetOrCreateChild(yyjson_val *key, yyjson_val *val,
                                                               const bool ignore_errors, const bool detect_geojson,
-                                                              const idx_t depth) {
+                                                              const idx_t depth, const bool top_level_only) {
 	D_ASSERT(yyjson_is_str(key));
 	auto &child = GetOrCreateChild(unsafe_yyjson_get_str(key), unsafe_yyjson_get_len(key));
-	JSONStructure::ExtractStructure(val, child, ignore_errors, detect_geojson, depth);
+	JSONStructure::ExtractStructure(val, child, ignore_errors, detect_geojson, depth, top_level_only);
 	return child;
 }
 
 static void ExtractStructureArray(yyjson_val *arr, JSONStructureNode &node, const bool ignore_errors,
-                                  const bool detect_geojson, const idx_t depth) {
+                                  const bool detect_geojson, const idx_t depth, const bool top_level_only) {
 	D_ASSERT(yyjson_is_arr(arr));
 	auto &description = node.GetOrCreateDescription(LogicalTypeId::LIST);
 	auto &child = description.GetOrCreateChild();
@@ -538,12 +538,12 @@ static void ExtractStructureArray(yyjson_val *arr, JSONStructureNode &node, cons
 	size_t idx, max;
 	yyjson_val *val;
 	yyjson_arr_foreach(arr, idx, max, val) {
-		JSONStructure::ExtractStructure(val, child, ignore_errors, detect_geojson, depth + 1);
+		JSONStructure::ExtractStructure(val, child, ignore_errors, detect_geojson, depth + 1, top_level_only);
 	}
 }
 
 static void ExtractStructureObject(yyjson_val *obj, JSONStructureNode &node, const bool ignore_errors,
-                                   const bool detect_geojson, const idx_t depth) {
+                                   const bool detect_geojson, const idx_t depth, const bool top_level_only) {
 	D_ASSERT(yyjson_is_obj(obj));
 	auto &description = node.GetOrCreateDescription(LogicalTypeId::STRUCT);
 
@@ -565,7 +565,7 @@ static void ExtractStructureObject(yyjson_val *obj, JSONStructureNode &node, con
 			                                    *insert_result.first + "\" in object %s",
 			                                obj);
 		}
-		description.GetOrCreateChild(key, val, ignore_errors, detect_geojson, depth + 1);
+		description.GetOrCreateChild(key, val, ignore_errors, detect_geojson, depth + 1, top_level_only);
 	}
 }
 
@@ -580,7 +580,7 @@ static void ExtractStructureVal(yyjson_val *val, JSONStructureNode &node) {
 }
 
 void JSONStructure::ExtractStructure(yyjson_val *val, JSONStructureNode &node, const bool ignore_errors,
-                                     const bool detect_geojson, const idx_t depth) {
+                                     const bool detect_geojson, const idx_t depth, const bool top_level_only) {
 	if (depth >= JSONCommon::MAX_RECURSION_DEPTH) {
 		throw InvalidInputException("JSON exceeds maximum recursion depth of %d", JSONCommon::MAX_RECURSION_DEPTH);
 	}
@@ -589,10 +589,13 @@ void JSONStructure::ExtractStructure(yyjson_val *val, JSONStructureNode &node, c
 	if (tag == (YYJSON_TYPE_NULL | YYJSON_SUBTYPE_NONE)) {
 		node.null_count++;
 	}
+	if (top_level_only && depth > 0) {
+		return;
+	}
 
 	switch (tag) {
 	case YYJSON_TYPE_ARR | YYJSON_SUBTYPE_NONE:
-		return ExtractStructureArray(val, node, ignore_errors, detect_geojson, depth);
+		return ExtractStructureArray(val, node, ignore_errors, detect_geojson, depth, top_level_only);
 	case YYJSON_TYPE_OBJ | YYJSON_SUBTYPE_NONE:
 		// A GeoJSON geometry is a leaf: it becomes GEOMETRY rather than a struct of type/coordinates. Detecting it
 		// here (rather than on the finished tree) means geometries of different kinds still merge into one type.
@@ -600,7 +603,7 @@ void JSONStructure::ExtractStructure(yyjson_val *val, JSONStructureNode &node, c
 			node.GetOrCreateDescription(LogicalTypeId::GEOMETRY);
 			return;
 		}
-		return ExtractStructureObject(val, node, ignore_errors, detect_geojson, depth);
+		return ExtractStructureObject(val, node, ignore_errors, detect_geojson, depth, top_level_only);
 	default:
 		return ExtractStructureVal(val, node);
 	}
@@ -802,6 +805,13 @@ static LogicalType GetMergedType(ClientContext &context, const JSONStructureNode
 	                                      map_inference_threshold, depth + 1, null_type);
 }
 
+bool JSONStructure::NeedsValueTypes(const JSONStructureNode &node, const idx_t map_inference_threshold) {
+	if (node.descriptions.size() != 1 || node.descriptions[0].type != LogicalTypeId::STRUCT) {
+		return false;
+	}
+	return node.descriptions[0].children.size() >= map_inference_threshold;
+}
+
 static LogicalType StructureToTypeObject(ClientContext &context, const JSONStructureNode &node, const idx_t max_depth,
                                          const double field_appearance_threshold, const idx_t map_inference_threshold,
                                          const idx_t depth, const LogicalType &null_type) {
@@ -847,7 +857,7 @@ static LogicalType StructureToTypeObject(ClientContext &context, const JSONStruc
 	}
 
 	// If we have many children and all children have similar-enough types we infer map
-	if (desc.children.size() >= map_inference_threshold) {
+	if (JSONStructure::NeedsValueTypes(node, map_inference_threshold)) {
 		LogicalType map_value_type = GetMergedType(context, node, max_depth, field_appearance_threshold,
 		                                           map_inference_threshold, depth + 1, LogicalTypeId::SQLNULL);
 

@@ -177,10 +177,12 @@ public:
 	static void AutoDetect(ClientContext &context, JSONScanData &json_data, const vector<OpenFileInfo> &files,
 	                       vector<shared_ptr<JSONReader>> &sampled_readers, vector<LogicalType> &return_types,
 	                       vector<Identifier> &names);
-	//! Sample the given files and build the JSON structure that describes all of them
+	//! Sample the given files and build the JSON structure that describes all of them. If "top_level_only" is set,
+	//! the values of top-level keys are not descended into (see JSONStructure::ExtractStructure)
 	static unique_ptr<JSONStructureNode> DetectStructure(ClientContext &context, JSONScanData &json_data,
 	                                                     const vector<OpenFileInfo> &files,
-	                                                     vector<shared_ptr<JSONReader>> &sampled_readers);
+	                                                     vector<shared_ptr<JSONReader>> &sampled_readers,
+	                                                     bool top_level_only = false);
 	//! Derive the columns that are read from a detected JSON structure
 	static void StructureToColumns(ClientContext &context, JSONReaderOptions &options, const JSONStructureNode &node,
 	                               vector<JSONFeatureColumn> &feature_columns, vector<LogicalType> &return_types,

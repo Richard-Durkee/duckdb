@@ -1,0 +1,169 @@
+# name: test/sql/json/table/read_json_single_column_record_type.test
+# description: Test how read_json decides between records and values when a single column is specified
+# group: [table]
+
+require json
+
+# a single column can name a key of the objects in the file
+statement ok
+COPY (SELECT '{"Records":[{"a":1},{"a":2}]}') TO '{TEST_DIR}/records.json' (FORMAT csv, QUOTE '', HEADER false)
+
+query I
+SELECT Records FROM read_json('{TEST_DIR}/records.json', columns={'Records': 'STRUCT(a INTEGER)[]'})
+----
+[{'a': 1}, {'a': 2}]
+
+# the key does not have to be present in the objects
+query I
+SELECT j FROM read_json('{TEST_DIR}/records.json', columns={'j': 'JSON'})
+----
+NULL
+
+query I
+SELECT j FROM read_json('{TEST_DIR}/records.json', columns={'j': 'JSON'}, records=false)
+----
+{"Records":[{"a":1},{"a":2}]}
+
+# nulls between objects do not change the record type
+statement ok
+COPY (SELECT unnest(['null', '{"j":1}', 'null'])) TO '{TEST_DIR}/nulls_and_objects.json' (FORMAT csv, QUOTE '', HEADER false)
+
+query I
+SELECT j FROM read_json('{TEST_DIR}/nulls_and_objects.json', columns={'j': 'JSON'}, format='newline_delimited')
+----
+NULL
+1
+NULL
+
+# one value that is not an object turns the whole file into values, wherever it is in the sample
+statement ok
+COPY (SELECT '{"j":1}' FROM range(3000) UNION ALL SELECT '42') TO '{TEST_DIR}/mixed.json' (FORMAT csv, QUOTE '', HEADER false)
+
+query II
+SELECT j, count(*) FROM read_json('{TEST_DIR}/mixed.json', columns={'j': 'JSON'}) GROUP BY j ORDER BY j
+----
+42	1
+{"j":1}	3000
+
+# every file of a scan has its own record type
+statement ok
+COPY (SELECT '1') TO '{TEST_DIR}/per_file_values.json' (FORMAT csv, QUOTE '', HEADER false)
+
+statement ok
+COPY (SELECT '{"j":2}') TO '{TEST_DIR}/per_file_records.json' (FORMAT csv, QUOTE '', HEADER false)
+
+query I
+SELECT j FROM read_json('{TEST_DIR}/per_file_*.json', columns={'j': 'INTEGER'}) ORDER BY j
+----
+1
+2
+
+# empty objects and empty keys cannot be a STRUCT, so they are read as values
+statement ok
+COPY (SELECT '{}') TO '{TEST_DIR}/empty_object.json' (FORMAT csv, QUOTE '', HEADER false)
+
+query I
+SELECT j FROM read_json('{TEST_DIR}/empty_object.json', columns={'j': 'JSON'})
+----
+{}
+
+statement ok
+COPY (SELECT '{"":1,"j":2}') TO '{TEST_DIR}/empty_key.json' (FORMAT csv, QUOTE '', HEADER false)
+
+query I
+SELECT j FROM read_json('{TEST_DIR}/empty_key.json', columns={'j': 'JSON'})
+----
+{"":1,"j":2}
+
+# keys that rarely appear make the objects a MAP, so they are read as values
+statement ok
+COPY (SELECT unnest(['{"j":1}', '{"b":2}'])) TO '{TEST_DIR}/sparse.json' (FORMAT csv, QUOTE '', HEADER false)
+
+query I
+SELECT j FROM read_json('{TEST_DIR}/sparse.json', columns={'j': 'JSON'}, field_appearance_threshold=0.9)
+----
+{"j":1}
+{"b":2}
+
+query I
+SELECT j FROM read_json('{TEST_DIR}/sparse.json', columns={'j': 'JSON'}, field_appearance_threshold=0.1)
+----
+1
+NULL
+
+# with many keys the types of the values decide: similar values make a MAP (values), different ones a STRUCT (records)
+statement ok
+COPY (SELECT '{"j":1,"b":2,"c":3}') TO '{TEST_DIR}/similar.json' (FORMAT csv, QUOTE '', HEADER false)
+
+statement ok
+COPY (SELECT '{"j":1,"b":{"x":1},"c":[1]}') TO '{TEST_DIR}/different.json' (FORMAT csv, QUOTE '', HEADER false)
+
+query I
+SELECT j FROM read_json('{TEST_DIR}/similar.json', columns={'j': 'JSON'}, map_inference_threshold=3)
+----
+{"j":1,"b":2,"c":3}
+
+query I
+SELECT j FROM read_json('{TEST_DIR}/different.json', columns={'j': 'JSON'}, map_inference_threshold=3)
+----
+1
+
+query I
+SELECT j FROM read_json('{TEST_DIR}/similar.json', columns={'j': 'JSON'}, map_inference_threshold=4)
+----
+1
+
+query I
+SELECT j FROM read_json('{TEST_DIR}/similar.json', columns={'j': 'JSON'}, map_inference_threshold=-1)
+----
+1
+
+query I
+SELECT j FROM read_json('{TEST_DIR}/records.json', columns={'j': 'JSON'}, maximum_depth=0)
+----
+{"Records":[{"a":1},{"a":2}]}
+
+# duplicate keys do not fail the detection
+statement ok
+COPY (SELECT '{"j":1,"b":{"a":1,"a":2},"j":2}') TO '{TEST_DIR}/duplicate_key.json' (FORMAT csv, QUOTE '', HEADER false)
+
+query I
+SELECT b FROM read_json('{TEST_DIR}/duplicate_key.json', columns={'b': 'JSON'})
+----
+{"a":1,"a":2}
+
+# the values of the keys are not descended into, so they can be nested deeper than schema detection supports
+statement ok
+COPY (SELECT '{"j":' || repeat('[', 200) || repeat(']', 200) || '}') TO '{TEST_DIR}/deep.json' (FORMAT csv, QUOTE '', HEADER false)
+
+query I
+SELECT length(j::VARCHAR) FROM read_json('{TEST_DIR}/deep.json', columns={'j': 'JSON'})
+----
+400
+
+# with "map_inference_threshold" keys or more the file is sampled a second time, for the types of the values
+statement ok
+COPY (SELECT '{"j":' || i || ',"b":"x","c":[1]}' FROM range(5000) t(i)) TO '{TEST_DIR}/many.json' (FORMAT csv, QUOTE '', HEADER false)
+
+query II
+SELECT count(*), sum(j) FROM read_json('{TEST_DIR}/many.json', columns={'j': 'BIGINT'}, map_inference_threshold=2)
+----
+5000	12497500
+
+# GeoJSON Features are recognized from their member names
+statement ok
+COPY (SELECT '{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{"name":"a"}}') TO '{TEST_DIR}/feature.geojson' (FORMAT csv, QUOTE '', HEADER false)
+
+query I
+SELECT name FROM read_json('{TEST_DIR}/feature.geojson', columns={'name': 'VARCHAR'})
+----
+a
+
+# a bare geometry is not an object with columns, so it is read as a value
+statement ok
+COPY (SELECT '{"type":"Point","coordinates":[1,2]}') TO '{TEST_DIR}/point.geojson' (FORMAT csv, QUOTE '', HEADER false)
+
+query I
+SELECT g FROM read_json('{TEST_DIR}/point.geojson', columns={'g': 'JSON'})
+----
+{"type":"Point","coordinates":[1,2]}

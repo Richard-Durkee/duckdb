@@ -1,4 +1,5 @@
 #include "duckdb/common/exception/binder_exception.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
@@ -41,9 +42,11 @@ static inline LogicalType RemoveDuplicateStructKeys(const LogicalType &type, con
 
 struct AutoDetectState {
 	AutoDetectState(ClientContext &context_p, JSONScanData &json_data_p, const vector<OpenFileInfo> &files,
-	                vector<shared_ptr<JSONReader>> &sampled_readers_p, MutableDateFormatMap &date_format_map)
+	                vector<shared_ptr<JSONReader>> &sampled_readers_p, MutableDateFormatMap &date_format_map,
+	                bool top_level_only)
 	    : context(context_p), json_data(json_data_p), files(files), sampled_readers(sampled_readers_p),
-	      date_format_map(date_format_map), files_scanned(0), tuples_scanned(0), bytes_scanned(0), total_file_size(0) {
+	      date_format_map(date_format_map), top_level_only(top_level_only), files_scanned(0), tuples_scanned(0),
+	      bytes_scanned(0), total_file_size(0) {
 	}
 
 	ClientContext &context;
@@ -51,6 +54,7 @@ struct AutoDetectState {
 	const vector<OpenFileInfo> &files;
 	vector<shared_ptr<JSONReader>> &sampled_readers;
 	MutableDateFormatMap &date_format_map;
+	const bool top_level_only;
 	atomic<idx_t> files_scanned;
 	atomic<idx_t> tuples_scanned;
 	atomic<idx_t> bytes_scanned;
@@ -105,10 +109,17 @@ public:
 			for (idx_t i = 0; i < next; i++) {
 				const auto &val = scan_state.values[i];
 				if (val) {
-					JSONStructure::ExtractStructure(val, node, true, options.geojson.value_or(false));
+					JSONStructure::ExtractStructure(val, node, true, options.geojson.value_or(false), 0,
+					                                auto_detect_state.top_level_only);
 				}
 			}
 			remaining -= next;
+			if (auto_detect_state.top_level_only) {
+				if (JSONStructure::NeedsValueTypes(node, options.map_inference_threshold)) {
+					break; // the file is sampled again, so there is no point in continuing
+				}
+				continue;
+			}
 			if (!node.ContainsVarchar()) { // Can't refine non-VARCHAR types
 				continue;
 			}
@@ -242,14 +253,15 @@ static void BindGeoJSONFeatureColumns(const LogicalType &type, const vector<Iden
 
 unique_ptr<JSONStructureNode> JSONScan::DetectStructure(ClientContext &context, JSONScanData &json_data,
                                                         const vector<OpenFileInfo> &files,
-                                                        vector<shared_ptr<JSONReader>> &sampled_readers) {
+                                                        vector<shared_ptr<JSONReader>> &sampled_readers,
+                                                        bool top_level_only) {
 	MutableDateFormatMap date_format_map(*json_data.date_format_map);
 	auto &options = json_data.options;
 	auto node = make_uniq<JSONStructureNode>(options.case_insensitive_keys);
 	idx_t file_count = files.size();
 	sampled_readers.resize(files.empty() ? 0 : files.size());
 
-	AutoDetectState auto_detect_state(context, json_data, files, sampled_readers, date_format_map);
+	AutoDetectState auto_detect_state(context, json_data, files, sampled_readers, date_format_map, top_level_only);
 	const auto num_threads = TaskScheduler::GetScheduler(context).NumberOfThreads();
 	const auto files_per_task = (file_count + num_threads - 1) / num_threads;
 	const auto num_tasks = (file_count + files_per_task - 1) / files_per_task;
@@ -347,7 +359,18 @@ void JSONScan::AutoDetect(ClientContext &context, JSONScanData &json_data, const
                           vector<shared_ptr<JSONReader>> &sampled_readers, vector<LogicalType> &return_types,
                           vector<Identifier> &names) {
 	json_data.record_type_auto_detected = json_data.options.record_type == JSONRecordType::AUTO_DETECT;
-	auto node = DetectStructure(context, json_data, files, sampled_readers);
+	// known columns only need records vs. values: usually the top-level keys decide that (pipes cannot be sampled
+	// twice)
+	auto &options = json_data.options;
+	auto &fs = FileSystem::GetFileSystem(context);
+	const bool record_type_only =
+	    !names.empty() &&
+	    std::none_of(files.begin(), files.end(), [&](const OpenFileInfo &file) { return fs.IsPipe(file.path); });
+	auto node = DetectStructure(context, json_data, files, sampled_readers, record_type_only);
+	if (record_type_only && JSONStructure::NeedsValueTypes(*node, options.map_inference_threshold)) {
+		sampled_readers.clear();
+		node = DetectStructure(context, json_data, files, sampled_readers);
+	}
 	StructureToColumns(context, json_data.options, *node, json_data.feature_columns, return_types, names);
 	if (json_data.keep_structure) {
 		// keep the structure around so it can be combined with the structures of other files later on

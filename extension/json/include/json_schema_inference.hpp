@@ -80,7 +80,7 @@ public:
 	JSONStructureNode &GetOrCreateChild();
 	JSONStructureNode &GetOrCreateChild(const char *key_ptr, size_t key_size);
 	JSONStructureNode &GetOrCreateChild(yyjson_val *key, yyjson_val *val, bool ignore_errors, bool detect_geojson,
-	                                    const idx_t depth);
+	                                    const idx_t depth, bool top_level_only);
 
 public:
 	//! Type of this description
@@ -102,9 +102,12 @@ public:
 
 struct JSONStructure {
 public:
+	//! If "top_level_only" is set, object keys and array elements of the top-level value are counted but not descended
 	static void ExtractStructure(yyjson_val *val, JSONStructureNode &node, bool ignore_errors, bool detect_geojson,
-	                             const idx_t depth = 0);
+	                             const idx_t depth = 0, bool top_level_only = false);
 	static void MergeNodes(JSONStructureNode &merged, const JSONStructureNode &node);
+	//! Whether an object has so many keys that the types of their values decide between a STRUCT and a MAP
+	static bool NeedsValueTypes(const JSONStructureNode &node, idx_t map_inference_threshold);
 	static LogicalType StructureToType(ClientContext &context, const JSONStructureNode &node, idx_t max_depth,
 	                                   double field_appearance_threshold, idx_t map_inference_threshold,
 	                                   idx_t depth = 0, const LogicalType &null_type = LogicalType::JSON());
