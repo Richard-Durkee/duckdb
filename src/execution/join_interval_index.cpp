@@ -111,6 +111,7 @@ public:
 			for (idx_t slot = begin; slot < end; slot++) {
 				const auto head = cast_uint64_to_pointer(slots[slot] & pointer_mask);
 				if (head) {
+					index.context.FastInterruptCheck();
 					IndexChain(head);
 				}
 			}

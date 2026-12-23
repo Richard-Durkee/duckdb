@@ -261,6 +261,33 @@ PRAGMA debug_force_external=false;
 statement ok
 PRAGMA disable_verification;
 
+# the index is built before the build side is turned into dictionaries, which overwrite the chain pointers
+statement ok
+CREATE TABLE ld AS SELECT 'x' || (i % 2) AS k, i::BIGINT AS start, i::BIGINT + 10 AS stop, (i * 7)::BIGINT AS id FROM range(2000) t(i);
+
+statement ok
+CREATE TABLE ed AS SELECT 'x' || (i % 2) AS k, (i % 2010)::BIGINT AS ts FROM range(1000000) t(i);
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+CALL enable_logging('PhysicalOperator');
+
+query II
+SELECT count(*), sum(l.id) FROM ed e JOIN ld l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop;
+----
+4975130	34791009015
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT count(*) > 0 OR current_setting('debug_force_external') OR current_setting('debug_disable_optimizer')
+FROM duckdb_logs_parsed('PhysicalOperator') WHERE event = 'IntervalIndex' AND info['chains']::INT = 2;
+----
+true
+
 # an external join, which indexes the chains of each round
 statement ok
 CREATE TABLE lx AS SELECT (i % 3000)::INTEGER AS k, ((i // 3000) * 10)::BIGINT AS start, ((i // 3000) * 10 + 10)::BIGINT AS stop FROM range(600000) t(i);

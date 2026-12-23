@@ -3512,6 +3512,7 @@ void JoinHashTable::Reset() {
 	probe_filter_type = ProbeFilterType::NONE;
 	probe_bloom_filter.reset();
 	materialized_dictionary.reset();
+	interval_index.reset();
 	bucket_shift = 0;
 	data_collection->Reset();
 	hash_map.Reset();
