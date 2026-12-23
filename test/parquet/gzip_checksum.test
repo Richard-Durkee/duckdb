@@ -1,0 +1,15 @@
+# name: test/parquet/gzip_checksum.test
+# description: Parquet GZIP pages are verified against the CRC-32 and size in the gzip footer
+# group: [parquet]
+
+require parquet
+
+statement error
+SELECT sum(i) FROM '{DATA_DIR}/parquet-testing/gzip_checksum/gzip_checksum_bad_crc.parquet';
+----
+<REGEX>:Invalid Input Error: Failed to read file .*: Failed to decompress GZIP block: incorrect data checksum.*
+
+statement error
+SELECT sum(i) FROM '{DATA_DIR}/parquet-testing/gzip_checksum/gzip_checksum_bad_size.parquet';
+----
+<REGEX>:Invalid Input Error: Failed to read file .*: Failed to decompress GZIP block: incorrect length check.*

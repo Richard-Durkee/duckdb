@@ -1,0 +1,178 @@
+# name: test/sql/copy/csv/test_gzip_checksum.test
+# description: Gzip members are verified against the CRC-32 and size in their footer
+# group: [csv]
+
+require json
+
+statement ok
+COPY (SELECT from_hex('1f8b08000000000000ff011000efff7b2276223a317d0a7b2276223a327d0ae964f60410000000')) TO '{TEST_DIR}/checksum_good.json.gz' (FORMAT BLOB, COMPRESSION none);
+
+statement ok
+COPY (SELECT from_hex('1f8b08000000000000ff011000efff7b2276223a317d0a7b2276223a377d0ae964f60410000000')) TO '{TEST_DIR}/checksum_payload.json.gz' (FORMAT BLOB, COMPRESSION none);
+
+statement ok
+COPY (SELECT from_hex('1f8b08000000000000ff011000efff7b2276223a317d0a7b2276223a327d0ae864f60410000000')) TO '{TEST_DIR}/checksum_crc.json.gz' (FORMAT BLOB, COMPRESSION none);
+
+statement ok
+COPY (SELECT from_hex('1f8b08000000000000ff011000efff7b2276223a317d0a7b2276223a327d0ae964f60411000000')) TO '{TEST_DIR}/checksum_size.json.gz' (FORMAT BLOB, COMPRESSION none);
+
+statement ok
+COPY (SELECT from_hex('1f8b08000000000000ff011000efff7b2276223a317d0a7b2276223a327d0ae964f604100000001f8b08000000000000ff011000efff7b2276223a317d0a7b2276223a377d0ae964f60410000000')) TO '{TEST_DIR}/checksum_second.json.gz' (FORMAT BLOB, COMPRESSION none);
+
+statement ok
+COPY (SELECT from_hex('1f8b08000000000000ff011000efff7b2276223a317d0a7b2276223a377d0ae964f604100000001f8b08000000000000ff011000efff7b2276223a317d0a7b2276223a327d0ae964f60410000000')) TO '{TEST_DIR}/checksum_first.json.gz' (FORMAT BLOB, COMPRESSION none);
+
+statement ok
+COPY (SELECT from_hex('1f8b08040000000000ff0600424302002e00011000efff7b2276223a317d0a7b2276223a327d0ae964f604100000001f8b08040000000000ff0600424302002e00011000efff7b2276223a317d0a7b2276223a327d0ae964f60410000000')) TO '{TEST_DIR}/checksum_bgzf_good.json.gz' (FORMAT BLOB, COMPRESSION none);
+
+statement ok
+COPY (SELECT from_hex('1f8b08040000000000ff0600424302002e00011000efff7b2276223a317d0a7b2276223a327d0ae964f604100000001f8b08040000000000ff0600424302002e00011000efff7b2276223a317d0a7b2276223a377d0ae964f60410000000')) TO '{TEST_DIR}/checksum_bgzf_bad.json.gz' (FORMAT BLOB, COMPRESSION none);
+
+query I
+SELECT sum(v) FROM read_json('{TEST_DIR}/checksum_good.json.gz');
+----
+3
+
+query I
+SELECT sum(v) FROM read_json('{TEST_DIR}/checksum_bgzf_good.json.gz');
+----
+6
+
+statement error
+SELECT sum(v) FROM read_json('{TEST_DIR}/checksum_payload.json.gz');
+----
+<REGEX>:.*incorrect data checksum.*
+
+statement error
+SELECT sum(v) FROM read_json('{TEST_DIR}/checksum_crc.json.gz');
+----
+<REGEX>:.*incorrect data checksum.*
+
+statement error
+SELECT sum(v) FROM read_json('{TEST_DIR}/checksum_second.json.gz');
+----
+<REGEX>:.*incorrect data checksum.*
+
+statement error
+SELECT sum(v) FROM read_json('{TEST_DIR}/checksum_first.json.gz');
+----
+<REGEX>:.*incorrect data checksum.*
+
+statement error
+SELECT sum(v) FROM read_json('{TEST_DIR}/checksum_bgzf_bad.json.gz');
+----
+<REGEX>:.*incorrect data checksum.*
+
+statement error
+SELECT sum(v) FROM read_json('{TEST_DIR}/checksum_size.json.gz');
+----
+<REGEX>:.*incorrect length check.*
+
+query I
+SELECT count(*) FROM read_csv('{TEST_DIR}/checksum_good.json.gz', header=false, delim='|', quote='', columns={'v': 'VARCHAR'}, auto_detect=false);
+----
+2
+
+query I
+SELECT count(*) FROM read_csv('{TEST_DIR}/checksum_bgzf_good.json.gz', header=false, delim='|', quote='', columns={'v': 'VARCHAR'}, auto_detect=false);
+----
+4
+
+statement error
+SELECT count(*) FROM read_csv('{TEST_DIR}/checksum_payload.json.gz', header=false, delim='|', quote='', columns={'v': 'VARCHAR'}, auto_detect=false);
+----
+<REGEX>:.*incorrect data checksum.*
+
+statement error
+SELECT count(*) FROM read_csv('{TEST_DIR}/checksum_crc.json.gz', header=false, delim='|', quote='', columns={'v': 'VARCHAR'}, auto_detect=false);
+----
+<REGEX>:.*incorrect data checksum.*
+
+statement error
+SELECT count(*) FROM read_csv('{TEST_DIR}/checksum_second.json.gz', header=false, delim='|', quote='', columns={'v': 'VARCHAR'}, auto_detect=false);
+----
+<REGEX>:.*incorrect data checksum.*
+
+statement error
+SELECT count(*) FROM read_csv('{TEST_DIR}/checksum_first.json.gz', header=false, delim='|', quote='', columns={'v': 'VARCHAR'}, auto_detect=false);
+----
+<REGEX>:.*incorrect data checksum.*
+
+statement error
+SELECT count(*) FROM read_csv('{TEST_DIR}/checksum_bgzf_bad.json.gz', header=false, delim='|', quote='', columns={'v': 'VARCHAR'}, auto_detect=false);
+----
+<REGEX>:.*incorrect data checksum.*
+
+statement error
+SELECT count(*) FROM read_csv('{TEST_DIR}/checksum_size.json.gz', header=false, delim='|', quote='', columns={'v': 'VARCHAR'}, auto_detect=false);
+----
+<REGEX>:.*incorrect length check.*
+
+# decompression errors are not row errors, so they cannot be ignored
+
+statement error
+SELECT count(*) FROM read_csv('{TEST_DIR}/checksum_payload.json.gz', header=false, delim='|', quote='', columns={'v': 'VARCHAR'}, auto_detect=false, ignore_errors=true);
+----
+<REGEX>:.*incorrect data checksum.*
+
+statement error
+SELECT count(*) FROM read_csv('{TEST_DIR}/checksum_size.json.gz', header=false, delim='|', quote='', columns={'v': 'VARCHAR'}, auto_detect=false, ignore_errors=true);
+----
+<REGEX>:.*incorrect length check.*
+
+query I
+SELECT replace(decode(system.compression.gzip_decompress(from_hex('1f8b08000000000000ff011000efff7b2276223a317d0a7b2276223a327d0ae964f60410000000'))), chr(10), ';');
+----
+{"v":1};{"v":2};
+
+statement error
+SELECT system.compression.gzip_decompress(from_hex('1f8b08000000000000ff011000efff7b2276223a317d0a7b2276223a377d0ae964f60410000000'));
+----
+<REGEX>:.*incorrect data checksum.*
+
+statement error
+SELECT system.compression.gzip_decompress(from_hex('1f8b08000000000000ff011000efff7b2276223a317d0a7b2276223a327d0ae964f60411000000'));
+----
+<REGEX>:.*incorrect length check.*
+
+statement error
+SELECT system.compression.gzip_decompress(from_hex('1f8b08000000000000ff011000efff7b2276223a317d0a7b2276223a327d0ae964f604100000001f8b08000000000000ff011000efff7b2276223a317d0a7b2276223a377d0ae964f60410000000'));
+----
+<REGEX>:.*incorrect data checksum.*
+
+statement error
+SELECT system.compression.gzip_decompress(from_hex('1f8b08000000000000ff011000efff7b2276223a317d0a7b2276223a377d0ae964f60410000000'), 16::UBIGINT);
+----
+<REGEX>:Invalid Input Error: Failed to decompress GZIP block: incorrect data checksum.*
+
+statement error
+SELECT system.compression.gzip_decompress(from_hex('1f8b08000000000000ff011000efff7b2276223a317d0a7b2276223a327d0ae864f60410000000'), 16::UBIGINT);
+----
+<REGEX>:Invalid Input Error: Failed to decompress GZIP block: incorrect data checksum.*
+
+statement error
+SELECT system.compression.gzip_decompress(from_hex('1f8b08000000000000ff011000efff7b2276223a317d0a7b2276223a327d0ae964f604100000001f8b08000000000000ff011000efff7b2276223a317d0a7b2276223a377d0ae964f60410000000'), 32::UBIGINT);
+----
+<REGEX>:Invalid Input Error: Failed to decompress GZIP block: incorrect data checksum.*
+
+# a large member whose decompressed data spans several read blocks
+statement ok
+CREATE TABLE large AS
+SELECT system.compression.gzip_compress(string_agg(i::VARCHAR, chr(10) ORDER BY i)::BLOB) AS data FROM range(3000000) t(i);
+
+statement ok
+COPY (SELECT data FROM large) TO '{TEST_DIR}/checksum_large_good.csv.gz' (FORMAT BLOB, COMPRESSION none);
+
+statement ok
+COPY (SELECT data[1:octet_length(data) - 8] || from_hex('00000000') || data[octet_length(data) - 3:] FROM large)
+TO '{TEST_DIR}/checksum_large_bad.csv.gz' (FORMAT BLOB, COMPRESSION none);
+
+query I
+SELECT count(*) FROM read_csv('{TEST_DIR}/checksum_large_good.csv.gz', header=false, columns={'i': 'BIGINT'});
+----
+3000000
+
+statement error
+SELECT count(*) FROM read_csv('{TEST_DIR}/checksum_large_bad.csv.gz', header=false, columns={'i': 'BIGINT'});
+----
+<REGEX>:.*incorrect data checksum.*

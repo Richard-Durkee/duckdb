@@ -276,6 +276,35 @@ Bytes VectorReference(const std::string &name) {
 	return Bytes();
 }
 
+Bytes GzipMember(const Bytes &input) {
+	idx_t size = GZipStream::MaxCompressedLength(input.size());
+	Bytes result(size);
+	GZipStream stream;
+	stream.Compress(reinterpret_cast<const char *>(input.data()), input.size(), reinterpret_cast<char *>(result.data()),
+	                &size);
+	result.resize(size);
+	return result;
+}
+
+//! Decodes a gzip stream that is passed to the decoder in pieces
+Bytes DecodeGzip(const Bytes &compressed, idx_t piece_size) {
+	GZipStreamDecoder decoder(true);
+	Bytes result;
+	uint8_t buffer[256];
+	for (idx_t offset = 0; offset < compressed.size(); offset += piece_size) {
+		const_data_ptr_t in = compressed.data() + offset;
+		const_data_ptr_t in_end = in + MinValue<idx_t>(piece_size, compressed.size() - offset);
+		data_ptr_t out;
+		do {
+			out = buffer;
+			decoder.Decode(in, in_end, out, buffer + sizeof(buffer));
+			result.insert(result.end(), buffer, out);
+		} while (in != in_end || out == buffer + sizeof(buffer));
+	}
+	decoder.Finish();
+	return result;
+}
+
 } // namespace
 
 TEST_CASE("CRC32 matches the reference value", "[gzip]") {
@@ -556,6 +585,28 @@ TEST_CASE("GZipStream compression and decompression", "[gzip]") {
 		for (idx_t cut : {idx_t(1), idx_t(5), idx_t(GZipStream::GZIP_FOOTER_SIZE)}) {
 			REQUIRE_THROWS(stream.Decompress(reinterpret_cast<const char *>(compressed.data()), compressed.size() - cut,
 			                                 reinterpret_cast<char *>(result.data()), result.size()));
+		}
+	}
+}
+
+TEST_CASE("GZipStreamDecoder verifies the footer of every member", "[gzip]") {
+	auto input = GenerateText();
+	auto member = GzipMember(input);
+	auto members = member;
+	members.insert(members.end(), member.begin(), member.end());
+	// pieces of every small size split the footer in all ways
+	for (idx_t piece = 1; piece <= idx_t(GZipStream::GZIP_FOOTER_SIZE) + 1; piece++) {
+		CAPTURE(piece);
+		auto decompressed = DecodeGzip(members, piece);
+		REQUIRE(decompressed.size() == input.size() * 2);
+		for (idx_t byte = 0; byte < GZipStream::GZIP_FOOTER_SIZE; byte++) {
+			CAPTURE(byte);
+			auto error = byte < 4 ? "incorrect data checksum" : "incorrect length check";
+			for (auto member_end : {member.size(), members.size()}) {
+				auto corrupt = members;
+				corrupt[member_end - GZipStream::GZIP_FOOTER_SIZE + byte] ^= 1;
+				REQUIRE_THROWS_WITH(DecodeGzip(corrupt, piece), Catch::Contains(error));
+			}
 		}
 	}
 }

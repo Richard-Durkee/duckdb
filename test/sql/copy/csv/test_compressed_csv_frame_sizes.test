@@ -9,7 +9,7 @@ COPY (SELECT from_hex('1f8b08040000000000ff0600424302002200010400fbff310a320a617
 statement error
 SELECT count(*) FROM read_csv('{TEST_DIR}/short_isize.csv.gz', auto_detect=false, header=false, columns={'v': 'INTEGER'})
 ----
-decompress to a different size than they state
+incorrect length check
 
 # ... that states 6 bytes
 statement ok
@@ -18,13 +18,13 @@ COPY (SELECT from_hex('1f8b08040000000000ff0600424302002200010400fbff310a320a617
 statement error
 SELECT count(*) FROM read_csv('{TEST_DIR}/long_isize.csv.gz', auto_detect=false, header=false, columns={'v': 'INTEGER'})
 ----
-decompress to a different size than they state
+incorrect length check
 
 # ... that states 0 bytes: it is decoded rather than skipped
 statement ok
 COPY (SELECT from_hex('1f8b08040000000000ff0600424302002200010400fbff310a320a6178e16900000000')) TO '{TEST_DIR}/zero_isize.csv.gz' (FORMAT BLOB, COMPRESSION none)
 
-query I
+statement error
 SELECT count(*) FROM read_csv('{TEST_DIR}/zero_isize.csv.gz', auto_detect=false, header=false, columns={'v': 'INTEGER'})
 ----
-2
+incorrect length check

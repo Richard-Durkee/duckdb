@@ -391,7 +391,7 @@ TEST_CASE("CompressedFileReader: a BGZF member that states a wrong size fails th
 	}
 	DuckDB db(nullptr);
 	Connection con(db);
-	for (int32_t delta : {-7, 7}) {
+	for (int32_t delta : {-100, -7, 7}) {
 		auto corrupted = original;
 		const auto stated = uint32_t(int64_t(isize) + delta);
 		for (idx_t i = 0; i < 4; i++) {
@@ -407,17 +407,11 @@ TEST_CASE("CompressedFileReader: a BGZF member that states a wrong size fails th
 			auto result =
 			    con.Query("SELECT count(*), sum(a), sum(b) FROM read_csv('" + path +
 			              "', header=false, columns={'a': 'BIGINT', 'b': 'BIGINT'}, buffer_size=" + buffer_size + ")");
-			// a block that holds the member checks its size - a member decoded in order is decoded without it
-			if (result->HasError()) {
-				REQUIRE(StringUtil::Contains(result->GetError(), "decompress to a different size than they state"));
-			} else {
-				REQUIRE(CHECK_COLUMN(*result, 0, {150000}));
-				REQUIRE(CHECK_COLUMN(*result, 1, {Value::HUGEINT(11249925000)}));
-				REQUIRE(CHECK_COLUMN(*result, 2, {Value::HUGEINT(74925000)}));
-			}
-			if (buffer_size == "65536") {
-				REQUIRE(result->HasError());
-			}
+			REQUIRE(result->HasError());
+			// far more output than stated is found by the reader, before the decoder reaches the footer
+			const auto expected =
+			    delta == -100 ? "decompress to a different size than they state" : "incorrect length check";
+			REQUIRE(StringUtil::Contains(result->GetError(), expected));
 		}
 	}
 }

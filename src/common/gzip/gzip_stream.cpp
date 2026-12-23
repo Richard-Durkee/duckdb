@@ -25,6 +25,11 @@ void GZipStreamDecoder::Fail(const string &message) const {
 	throw InvalidInputException(message);
 }
 
+void GZipStreamDecoder::FailData(const char *error) const {
+	auto prefix = streaming ? "Failed to decode gzip stream" : "Failed to decompress GZIP block";
+	Fail(StringUtil::Format("%s: %s", prefix, error));
+}
+
 void GZipStreamDecoder::VerifyHeader() const {
 	if (header[0] != 0x1F || header[1] != 0x8B) {
 		Fail("Input is not a GZIP stream");
@@ -37,17 +42,30 @@ void GZipStreamDecoder::VerifyHeader() const {
 	}
 }
 
+void GZipStreamDecoder::VerifyFooter() const {
+	auto expected_crc = LoadLE<uint32_t>(footer);
+	auto expected_size = LoadLE<uint32_t>(footer + sizeof(uint32_t));
+	if (member_crc != expected_crc) {
+		FailData("incorrect data checksum");
+	}
+	if (member_size != expected_size) {
+		FailData("incorrect length check");
+	}
+}
+
 bool GZipStreamDecoder::ConsumeHeader(const_data_ptr_t &in, const_data_ptr_t in_end) {
 	while (in < in_end) {
 		auto available = NumericCast<idx_t>(in_end - in);
 		switch (state) {
 		case State::FOOTER: {
 			auto consume_count = MinValue<idx_t>(available, state_bytes_remaining);
+			memcpy(footer + GZipStream::GZIP_FOOTER_SIZE - state_bytes_remaining, in, consume_count);
 			in += consume_count;
 			state_bytes_remaining -= consume_count;
 			if (state_bytes_remaining > 0) {
 				return false;
 			}
+			VerifyFooter();
 			state = State::HEADER;
 			header_size = 0;
 			header_bytes = 0;
@@ -136,8 +154,15 @@ void GZipStreamDecoder::Decode(const_data_ptr_t &in, const_data_ptr_t in_end, da
 				return;
 			}
 			inflater.Reset();
+			member_crc = 0;
+			member_size = 0;
 		}
-		switch (inflater.Inflate(in, in_end, out, out_end)) {
+		auto out_start = out;
+		auto status = inflater.Inflate(in, in_end, out, out_end);
+		auto written = NumericCast<idx_t>(out - out_start);
+		member_crc = GZipCRC32(member_crc, out_start, written);
+		member_size += static_cast<uint32_t>(written);
+		switch (status) {
 		case InflateStatus::STREAM_END:
 			// the member ended: its footer follows, then possibly another member
 			state = State::FOOTER;
@@ -147,10 +172,7 @@ void GZipStreamDecoder::Decode(const_data_ptr_t &in, const_data_ptr_t in_end, da
 		case InflateStatus::NEED_OUTPUT:
 			return;
 		case InflateStatus::DATA_ERROR:
-			if (streaming) {
-				Fail(StringUtil::Format("Failed to decode gzip stream: %s", inflater.ErrorMessage()));
-			}
-			Fail(StringUtil::Format("Failed to decompress GZIP block: %s", inflater.ErrorMessage()));
+			FailData(inflater.ErrorMessage());
 		}
 	}
 }

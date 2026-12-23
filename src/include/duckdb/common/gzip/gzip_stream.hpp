@@ -24,7 +24,7 @@ public:
 
 public:
 	//! Decode as much of [in, in_end) into [out, out_end) as fits, advancing both pointers. Stops early only once
-	//! the output is full
+	//! the output is full. Throws if a member does not match the checksum or size of its footer
 	DUCKDB_API void Decode(const_data_ptr_t &in, const_data_ptr_t in_end, data_ptr_t &out, data_ptr_t out_end);
 	//! Called once the input ran out, throws if the stream is incomplete
 	DUCKDB_API void Finish();
@@ -35,7 +35,9 @@ private:
 	//! Consume member header (or footer) bytes, returns true once the deflate data of a member starts
 	bool ConsumeHeader(const_data_ptr_t &in, const_data_ptr_t in_end);
 	void VerifyHeader() const;
+	void VerifyFooter() const;
 	[[noreturn]] void Fail(const string &message) const;
+	[[noreturn]] void FailData(const char *error) const;
 
 private:
 	bool streaming;
@@ -47,6 +49,10 @@ private:
 	uint8_t header[10];
 	idx_t xlen_bytes = 0;
 	uint8_t xlen[2];
+	uint8_t footer[8];
+	//! CRC-32 and size (modulo 2^32) of the data decoded from the current member
+	uint32_t member_crc = 0;
+	uint32_t member_size = 0;
 	//! Number of members whose header was read
 	idx_t member_count = 0;
 };
