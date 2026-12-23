@@ -73,13 +73,15 @@ struct NegativeInnerProductOp {
 
 struct CosineSimilarityOp {
 	static constexpr bool ALLOW_EMPTY = false;
+	//! Shorter arrays compute all three sums in one loop, as three separate ArrayFoldSum passes can be slower for them
+	static constexpr idx_t FOLD_THRESHOLD = 4 * ARRAY_FOLD_LANES;
 
 	template <class TYPE>
 	static TYPE Operation(const TYPE *lhs_data, const TYPE *rhs_data, const idx_t count) {
 		TYPE distance = 0;
 		TYPE norm_l = 0;
 		TYPE norm_r = 0;
-		if (count < ARRAY_FOLD_LANES) {
+		if (count < FOLD_THRESHOLD) {
 			for (idx_t i = 0; i < count; i++) {
 				const auto x = lhs_data[i];
 				const auto y = rhs_data[i];
