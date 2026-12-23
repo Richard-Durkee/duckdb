@@ -65,6 +65,11 @@ public:
 	Type GetType() const {
 		return type;
 	}
+	//! The chain heads of a ROWS table, zero for empty slots
+	array_ptr<const uint64_t> GetRowHeads() const {
+		D_ASSERT(type == Type::ROWS);
+		return GetEntries();
+	}
 	bool TracksMatches() const {
 		return track_matches;
 	}

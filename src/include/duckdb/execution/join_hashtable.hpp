@@ -24,6 +24,7 @@
 #include "duckdb/execution/aggregate_hashtable.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/execution/ht_entry.hpp"
+#include "duckdb/execution/join_interval_index.hpp"
 #include "duckdb/execution/perfect_hash_join_table.hpp"
 #include "duckdb/parallel/sharded_counter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
@@ -262,10 +263,15 @@ public:
 		                             optional_ptr<SelectionVector> no_match_sel, idx_t no_match_offset = 0);
 
 	private:
+		//! Position in the interval index of each probe row, allocated when the hash table has one
+		unique_ptr<IntervalProbeState> interval_state;
+
 		unique_ptr<ExpressionExecutor> residual_executor;
 		unique_ptr<ResidualPredicateProbeState> residual_state;
 
 	public:
+		//! Move the rows whose chain is indexed to their first candidate
+		void InitializeIntervalChains();
 		void AdvancePointers();
 		void AdvancePointers(const SelectionVector &sel, idx_t sel_count);
 		void GatherResult(Vector &result, const SelectionVector &sel_vector, const idx_t count, const idx_t col_idx);
@@ -509,6 +515,10 @@ public:
 	bool insert_duplicate_keys = true;
 	//! Residual predicate to evaluate during probing
 	optional_ptr<Expression> residual_predicate;
+	//! The pair of range conditions that long chains are indexed on, if any
+	bool has_interval_conditions = false;
+	IntervalConditions interval_conditions;
+	unique_ptr<JoinIntervalIndex> interval_index;
 	//! Residual predicate mapping info
 	unique_ptr<ResidualPredicateInfo> residual_info;
 	//! Mapping from lhs_output_columns positions to lhs_probe_data positions
@@ -704,6 +714,10 @@ private:
 	//! Copying not allowed
 	JoinHashTable(const JoinHashTable &) = delete;
 
+	void BuildIntervalIndex();
+	void ProbeInternal(ScanStructure &scan_structure, DataChunk &keys, TupleDataChunkState &key_state,
+	                   ProbeState &probe_state, optional_ptr<Vector> precomputed_hashes);
+
 public:
 	//===--------------------------------------------------------------------===//
 	// External Join
@@ -777,9 +791,13 @@ public:
 		const auto capacity = NextPowerOfTwo(LossyNumericCast<idx_t>(static_cast<double>(count) * load_factor));
 		return MaxValue<idx_t>(capacity, MINIMUM_CAPACITY);
 	}
-	//! Size of the pointer table (in bytes)
+	//! Size of the pointer table (in bytes), including the interval index if the conditions allow one
 	idx_t PointerTableSize(idx_t count) const {
-		return PointerTableCapacity(count) * sizeof(data_ptr_t);
+		auto size = PointerTableCapacity(count) * sizeof(data_ptr_t);
+		if (has_interval_conditions) {
+			size += JoinIntervalIndex::EstimateSize(interval_conditions, conditions, count);
+		}
+		return size;
 	}
 
 	//! Choose a local probe filter before finalizing an in-memory join. A disjunctive scan filter can pass rows

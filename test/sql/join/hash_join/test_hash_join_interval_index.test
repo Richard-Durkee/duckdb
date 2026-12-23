@@ -1,0 +1,279 @@
+# name: test/sql/join/hash_join/test_hash_join_interval_index.test
+# description: Hash join that indexes long chains on a pair of range conditions
+# group: [hash_join]
+
+# Every check runs the join twice: as comparisons, which can use the interval index, and with the range
+# conditions hidden in a CASE expression, which the join evaluates as an arbitrary residual predicate.
+
+statement ok
+PRAGMA enable_verification
+
+# 8 keys with long chains, 500 keys with short chains, NULL keys and bounds, one very long lease per key,
+# empty intervals (stop <= start) and duplicate rows
+statement ok
+CREATE TABLE l AS
+SELECT CASE WHEN i % 97 = 0 THEN NULL WHEN i < 4000 THEN i % 8 ELSE 8 + i % 500 END::INTEGER AS k,
+       CASE WHEN i % 89 = 0 THEN NULL ELSE (i * 7919) % 1000 END::BIGINT AS start,
+       CASE WHEN i % 83 = 0 THEN NULL WHEN i < 8 THEN 100000 ELSE (i * 7919) % 1000 + i % 41 - 5 END::BIGINT AS stop,
+       (i % 4500)::INTEGER AS id
+FROM range(5000) t(i);
+
+statement ok
+CREATE TABLE e AS
+SELECT i::INTEGER AS id,
+       CASE WHEN i % 101 = 0 THEN NULL ELSE i % 530 END::INTEGER AS k,
+       CASE WHEN i % 103 = 0 THEN NULL ELSE (i * 31) % 1050 - 20 END::BIGINT AS ts
+FROM range(20000) t(i);
+
+statement ok
+CREATE MACRO matches(ts, lo, hi) AS CASE WHEN ts >= lo AND ts < hi THEN true ELSE false END;
+
+statement ok
+CALL enable_logging('PhysicalOperator');
+
+query II
+SELECT count(*) > 0, sum(l.id) > 0 FROM e JOIN l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop;
+----
+true	true
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT count(*) > 0 FROM duckdb_logs_parsed('PhysicalOperator') WHERE event = 'IntervalIndex' AND info['chains']::INT >= 8;
+----
+true
+
+# INNER, all strictness combinations, conditions written from either side
+foreach lower >= >
+
+foreach upper < <=
+
+query IIII
+(SELECT e.id, e.ts, l.start, l.stop FROM e JOIN l ON e.k = l.k AND e.ts {lower} l.start AND e.ts {upper} l.stop
+ EXCEPT ALL
+ SELECT e.id, e.ts, l.start, l.stop FROM e JOIN l ON e.k = l.k AND CASE WHEN e.ts {lower} l.start AND e.ts {upper} l.stop THEN true ELSE false END)
+UNION ALL
+(SELECT e.id, e.ts, l.start, l.stop FROM e JOIN l ON e.k = l.k AND CASE WHEN e.ts {lower} l.start AND e.ts {upper} l.stop THEN true ELSE false END
+ EXCEPT ALL
+ SELECT e.id, e.ts, l.start, l.stop FROM e JOIN l ON e.k = l.k AND e.ts {lower} l.start AND e.ts {upper} l.stop);
+----
+
+endloop
+
+endloop
+
+# outer joins
+foreach jointype LEFT RIGHT FULL
+
+query IIIII
+(SELECT e.id, e.ts, l.id, l.start, l.stop FROM e {jointype} JOIN l ON e.k = l.k AND l.start <= e.ts AND l.stop > e.ts
+ EXCEPT ALL
+ SELECT e.id, e.ts, l.id, l.start, l.stop FROM e {jointype} JOIN l ON e.k = l.k AND matches(e.ts, l.start, l.stop))
+UNION ALL
+(SELECT e.id, e.ts, l.id, l.start, l.stop FROM e {jointype} JOIN l ON e.k = l.k AND matches(e.ts, l.start, l.stop)
+ EXCEPT ALL
+ SELECT e.id, e.ts, l.id, l.start, l.stop FROM e {jointype} JOIN l ON e.k = l.k AND l.start <= e.ts AND l.stop > e.ts);
+----
+
+endloop
+
+# SEMI and ANTI, with the long-chain side as build side and as probe side (RIGHT_SEMI / RIGHT_ANTI)
+statement ok
+CREATE TABLE e_small AS FROM e WHERE id % 200 = 0;
+
+foreach jointype SEMI ANTI
+
+query II
+(SELECT e.id, e.ts FROM e {jointype} JOIN l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop
+ EXCEPT ALL
+ SELECT e.id, e.ts FROM e {jointype} JOIN l ON e.k = l.k AND matches(e.ts, l.start, l.stop))
+UNION ALL
+(SELECT e.id, e.ts FROM e {jointype} JOIN l ON e.k = l.k AND matches(e.ts, l.start, l.stop)
+ EXCEPT ALL
+ SELECT e.id, e.ts FROM e {jointype} JOIN l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop);
+----
+
+query II
+(SELECT e.id, e.ts FROM e_small e {jointype} JOIN l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop
+ EXCEPT ALL
+ SELECT e.id, e.ts FROM e_small e {jointype} JOIN l ON e.k = l.k AND matches(e.ts, l.start, l.stop))
+UNION ALL
+(SELECT e.id, e.ts FROM e_small e {jointype} JOIN l ON e.k = l.k AND matches(e.ts, l.start, l.stop)
+ EXCEPT ALL
+ SELECT e.id, e.ts FROM e_small e {jointype} JOIN l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop);
+----
+
+endloop
+
+# MARK
+query IT
+(SELECT e.id, EXISTS (SELECT 1 FROM l WHERE e.k = l.k AND e.ts >= l.start AND e.ts < l.stop) FROM e
+ EXCEPT ALL
+ SELECT e.id, EXISTS (SELECT 1 FROM l WHERE e.k = l.k AND matches(e.ts, l.start, l.stop)) FROM e);
+----
+
+# NULL-safe keys keep NULL keys in one chain
+query III
+(SELECT e.id, l.id, l.start FROM e JOIN l ON e.k IS NOT DISTINCT FROM l.k AND e.ts >= l.start AND e.ts < l.stop
+ EXCEPT ALL
+ SELECT e.id, l.id, l.start FROM e JOIN l ON e.k IS NOT DISTINCT FROM l.k AND matches(e.ts, l.start, l.stop))
+UNION ALL
+(SELECT e.id, l.id, l.start FROM e JOIN l ON e.k IS NOT DISTINCT FROM l.k AND matches(e.ts, l.start, l.stop)
+ EXCEPT ALL
+ SELECT e.id, l.id, l.start FROM e JOIN l ON e.k IS NOT DISTINCT FROM l.k AND e.ts >= l.start AND e.ts < l.stop);
+----
+
+# an additional condition and a residual predicate on top of the pair of bounds
+query II
+(SELECT e.id, l.id FROM e JOIN l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop AND e.id <> l.id AND (e.id + l.id) % 3 = 0
+ EXCEPT ALL
+ SELECT e.id, l.id FROM e JOIN l ON e.k = l.k AND matches(e.ts, l.start, l.stop) AND e.id <> l.id AND (e.id + l.id) % 3 = 0)
+UNION ALL
+(SELECT e.id, l.id FROM e JOIN l ON e.k = l.k AND matches(e.ts, l.start, l.stop) AND e.id <> l.id AND (e.id + l.id) % 3 = 0
+ EXCEPT ALL
+ SELECT e.id, l.id FROM e JOIN l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop AND e.id <> l.id AND (e.id + l.id) % 3 = 0);
+----
+
+# other key and bound types; a VARCHAR key does not use the direct lookup
+statement ok
+CREATE OR REPLACE TABLE lt AS SELECT 'key' || k AS k, CASE WHEN start % 53 = 0 THEN 'nan'::DOUBLE WHEN start % 59 = 0 THEN 'infinity'::DOUBLE ELSE start::DOUBLE / 3 END AS start, CASE WHEN stop % 53 = 0 THEN 'nan'::DOUBLE WHEN stop % 59 = 0 THEN 'infinity'::DOUBLE ELSE stop::DOUBLE / 3 END AS stop, id FROM l;
+
+statement ok
+CREATE OR REPLACE TABLE et AS SELECT 'key' || k AS k, CASE WHEN ts % 53 = 0 THEN 'nan'::DOUBLE WHEN ts % 59 = 0 THEN 'infinity'::DOUBLE ELSE ts::DOUBLE / 3 END AS ts, id FROM e;
+
+# DOUBLE
+query II
+(SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop
+ EXCEPT ALL
+ SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND matches(e.ts, l.start, l.stop))
+UNION ALL
+(SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND matches(e.ts, l.start, l.stop)
+ EXCEPT ALL
+ SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop);
+----
+
+statement ok
+CREATE OR REPLACE TABLE lt AS SELECT 'key' || k AS k, make_timestamp(start * 1000000) AS start, make_timestamp(stop * 1000000) AS stop, id FROM l;
+
+statement ok
+CREATE OR REPLACE TABLE et AS SELECT 'key' || k AS k, make_timestamp(ts * 1000000) AS ts, id FROM e;
+
+# TIMESTAMP
+query II
+(SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop
+ EXCEPT ALL
+ SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND matches(e.ts, l.start, l.stop))
+UNION ALL
+(SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND matches(e.ts, l.start, l.stop)
+ EXCEPT ALL
+ SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop);
+----
+
+statement ok
+CREATE OR REPLACE TABLE lt AS SELECT 'key' || k AS k, DATE '2000-01-01' + start::INTEGER AS start, DATE '2000-01-01' + stop::INTEGER AS stop, id FROM l;
+
+statement ok
+CREATE OR REPLACE TABLE et AS SELECT 'key' || k AS k, DATE '2000-01-01' + ts::INTEGER AS ts, id FROM e;
+
+# DATE
+query II
+(SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop
+ EXCEPT ALL
+ SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND matches(e.ts, l.start, l.stop))
+UNION ALL
+(SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND matches(e.ts, l.start, l.stop)
+ EXCEPT ALL
+ SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop);
+----
+
+statement ok
+CREATE OR REPLACE TABLE lt AS SELECT 'key' || k AS k, start::HUGEINT * 100000000000000000000 AS start, stop::HUGEINT * 100000000000000000000 AS stop, id FROM l;
+
+statement ok
+CREATE OR REPLACE TABLE et AS SELECT 'key' || k AS k, ts::HUGEINT * 100000000000000000000 AS ts, id FROM e;
+
+# HUGEINT
+query II
+(SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop
+ EXCEPT ALL
+ SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND matches(e.ts, l.start, l.stop))
+UNION ALL
+(SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND matches(e.ts, l.start, l.stop)
+ EXCEPT ALL
+ SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop);
+----
+
+statement ok
+CREATE OR REPLACE TABLE lt AS SELECT 'key' || k AS k, ((start + 20) % 256)::UTINYINT AS start, ((stop + 20) % 256)::UTINYINT AS stop, id FROM l;
+
+statement ok
+CREATE OR REPLACE TABLE et AS SELECT 'key' || k AS k, ((ts + 20) % 256)::UTINYINT AS ts, id FROM e;
+
+# UTINYINT
+query II
+(SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop
+ EXCEPT ALL
+ SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND matches(e.ts, l.start, l.stop))
+UNION ALL
+(SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND matches(e.ts, l.start, l.stop)
+ EXCEPT ALL
+ SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop);
+----
+
+statement ok
+CREATE OR REPLACE TABLE lt AS SELECT 'key' || k AS k, (start / 8)::DECIMAL(18,3) AS start, (stop / 8)::DECIMAL(18,3) AS stop, id FROM l;
+
+statement ok
+CREATE OR REPLACE TABLE et AS SELECT 'key' || k AS k, (ts / 8)::DECIMAL(18,3) AS ts, id FROM e;
+
+# DECIMAL
+query II
+(SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop
+ EXCEPT ALL
+ SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND matches(e.ts, l.start, l.stop))
+UNION ALL
+(SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND matches(e.ts, l.start, l.stop)
+ EXCEPT ALL
+ SELECT e.id, l.id FROM et e JOIN lt l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop);
+----
+
+# external hash join, which builds the index once per round
+statement ok
+CREATE TABLE expected AS SELECT e.id AS eid, l.id AS lid, l.start FROM e FULL JOIN l ON e.k = l.k AND matches(e.ts, l.start, l.stop);
+
+statement ok
+PRAGMA debug_force_external=true;
+
+query III
+(SELECT e.id, l.id, l.start FROM e FULL JOIN l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop
+ EXCEPT ALL
+ FROM expected)
+UNION ALL
+(FROM expected
+ EXCEPT ALL
+ SELECT e.id, l.id, l.start FROM e FULL JOIN l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop);
+----
+
+statement ok
+PRAGMA debug_force_external=false;
+
+statement ok
+PRAGMA disable_verification;
+
+statement ok
+CREATE TABLE lbig AS SELECT (i % 20)::INTEGER AS k, ((i // 20) * 10)::BIGINT AS start, ((i // 20) * 10 + 10)::BIGINT AS stop FROM range(600000) t(i);
+
+statement ok
+CREATE TABLE ebig AS SELECT (hash(i) % 20)::INTEGER AS k, (hash(i + 77) % 300000)::BIGINT AS ts FROM range(600000) t(i);
+
+statement ok
+SET threads = 2;
+
+statement ok
+SET memory_limit = '40MB';
+
+query II
+SELECT count(*), count(*) FILTER (WHERE e.ts >= l.start AND e.ts < l.stop) FROM ebig e JOIN lbig l ON e.k = l.k AND e.ts >= l.start AND e.ts < l.stop;
+----
+600000	600000

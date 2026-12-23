@@ -15,6 +15,7 @@ add_library_unity(
   expression_executor_state.cpp
   ie_join_union.cpp
   join_hashtable.cpp
+  join_interval_index.cpp
   mark_join_row_comparison.cpp
   perfect_hash_join_table.cpp
   physical_operator.cpp

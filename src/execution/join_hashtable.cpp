@@ -170,6 +170,8 @@ JoinHashTable::JoinHashTable(ClientContext &context_p, const PhysicalOperator &o
 		insert_duplicate_keys = false;
 	}
 
+	has_interval_conditions = JoinIntervalIndex::TryGetConditions(conditions, interval_conditions);
+
 	InitializePartitionMasks();
 	// Layout-dependent state is published lazily on the first Sink chunk (see FinishInitWithLayout).
 }
@@ -1418,7 +1420,31 @@ void JoinHashTable::MarkFinalized() {
 	    GetPrefixRangeFilter(0)->IsPublished()) {
 		probe_filter_type = ProbeFilterType::NONE;
 	}
+	BuildIntervalIndex();
 	finalized = true;
+}
+
+void JoinHashTable::BuildIntervalIndex() {
+	interval_index.reset();
+	if (!has_interval_conditions || !chains_longer_than_one.load(std::memory_order_relaxed)) {
+		return;
+	}
+	auto index = JoinIntervalIndex::Create(context, interval_conditions, conditions);
+	if (perfect_hash_table) {
+		if (perfect_hash_table->GetType() != PerfectHashJoinTable::Type::ROWS) {
+			return;
+		}
+		index->Build(perfect_hash_table->GetRowHeads(), NumericLimits<uint64_t>::Maximum(), *layout_ptr,
+		             pointer_offset);
+	} else {
+		const array_ptr<const uint64_t> slots(reinterpret_cast<const uint64_t *>(hash_map.get()), capacity);
+		index->Build(slots, ht_entry_t::POINTER_MASK, *layout_ptr, pointer_offset);
+	}
+	DUCKDB_LOG(context, PhysicalOperatorLogType, op, "PhysicalHashJoin", "IntervalIndex",
+	           {{"chains", to_string(index->IndexedChains())}, {"rows", to_string(index->IndexedRows())}});
+	if (index->IndexedChains() > 0) {
+		interval_index = std::move(index);
+	}
 }
 
 void JoinHashTable::InitializePrefixRangeFilter(idx_t key_idx, const Value &min, const Value &max, idx_t max_bits) {
@@ -1943,6 +1969,14 @@ bool JoinHashTable::TryEnableExactMembershipLookup() {
 
 void JoinHashTable::Probe(ScanStructure &scan_structure, DataChunk &keys, TupleDataChunkState &key_state,
                           ProbeState &probe_state, optional_ptr<Vector> precomputed_hashes) {
+	ProbeInternal(scan_structure, keys, key_state, probe_state, precomputed_hashes);
+	if (interval_index) {
+		scan_structure.InitializeIntervalChains();
+	}
+}
+
+void JoinHashTable::ProbeInternal(ScanStructure &scan_structure, DataChunk &keys, TupleDataChunkState &key_state,
+                                  ProbeState &probe_state, optional_ptr<Vector> precomputed_hashes) {
 	if (membership_lookup == MembershipLookup::ENABLED) {
 		scan_structure.is_null = false;
 		scan_structure.finished = false;
@@ -2478,8 +2512,62 @@ idx_t JoinHashTable::AdvancePointers(Vector &pointers, SelectionVector &out_sel,
 	                               : AdvancePointers<false>(pointers, out_sel, sel, count);
 }
 
+void ScanStructure::InitializeIntervalChains() {
+	if (count == 0) {
+		return;
+	}
+	if (!interval_state) {
+		interval_state = make_uniq<IntervalProbeState>();
+	}
+	const auto &index = *ht.interval_index;
+	const auto &lower_keys = key_state.vector_data[index.interval.lower].unified;
+	const auto &upper_keys = key_state.vector_data[index.interval.upper].unified;
+	auto ptrs = FlatVector::GetDataMutable<data_ptr_t>(pointers);
+	idx_t new_count = 0;
+	for (idx_t i = 0; i < count; i++) {
+		const auto idx = sel_vector.get_index(i);
+		const auto link = cast_pointer_to_uint64(ht.materialized_dictionary ? ht.GetNextPointer<true>(ptrs[idx])
+		                                                                    : ht.GetNextPointer<false>(ptrs[idx]));
+		if (link & JoinIntervalIndex::CHAIN_TAG) {
+			const auto chain =
+			    reinterpret_cast<const IntervalChain *>(cast_uint64_to_pointer(link & ~JoinIntervalIndex::CHAIN_TAG));
+			interval_state->chains[idx] = chain;
+			ptrs[idx] = index.Start(*chain, lower_keys, upper_keys, idx, interval_state->positions[idx]);
+			if (!ptrs[idx]) {
+				continue;
+			}
+		} else {
+			interval_state->chains[idx] = nullptr;
+		}
+		sel_vector.set_index(new_count++, idx);
+	}
+	count = new_count;
+}
+
 void ScanStructure::AdvancePointers(const SelectionVector &sel, idx_t sel_count) {
-	count = ht.AdvancePointers(pointers, sel_vector, sel, sel_count);
+	if (!ht.interval_index) {
+		count = ht.AdvancePointers(pointers, sel_vector, sel, sel_count);
+		return;
+	}
+	const auto &index = *ht.interval_index;
+	const auto &upper_keys = key_state.vector_data[index.interval.upper].unified;
+	auto ptrs = FlatVector::GetDataMutable<data_ptr_t>(pointers);
+	idx_t new_count = 0;
+	for (idx_t i = 0; i < sel_count; i++) {
+		const auto idx = sel.get_index(i);
+		const auto chain = interval_state->chains[idx];
+		if (chain) {
+			ptrs[idx] = index.Next(*chain, upper_keys, idx, interval_state->positions[idx]);
+		} else if (ht.materialized_dictionary) {
+			ptrs[idx] = ht.GetNextPointer<true>(ptrs[idx]);
+		} else {
+			ptrs[idx] = ht.GetNextPointer<false>(ptrs[idx]);
+		}
+		if (ptrs[idx]) {
+			sel_vector.set_index(new_count++, idx);
+		}
+	}
+	count = new_count;
 }
 
 void ScanStructure::AdvancePointers() {
@@ -3489,6 +3577,7 @@ void JoinHashTable::ResetForNewIterationSinglePartition() {
 	finalized = false;
 	has_null = false;
 	chains_longer_than_one.store(false, std::memory_order_relaxed);
+	interval_index.reset();
 	probe_matches.Reset();
 	load_factor = DEFAULT_LOAD_FACTOR;
 	ClearBuildBloomFilters();
@@ -3605,6 +3694,9 @@ void JoinHashTable::ProbeAndSpill(ScanStructure &scan_structure, DataChunk &prob
 	// now initialize the pointers of the scan structure based on the hashes
 	GetRowPointers(probe_keys, key_state, probe_state, hashes, current_sel, scan_structure.count,
 	               scan_structure.pointers, scan_structure.sel_vector, scan_structure.has_null_value_filter);
+	if (interval_index) {
+		scan_structure.InitializeIntervalChains();
+	}
 }
 
 ProbeSpill::ProbeSpill(JoinHashTable &ht, ClientContext &context, const vector<LogicalType> &probe_types)
