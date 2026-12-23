@@ -242,6 +242,15 @@ struct ReadAheadBuffer {
 	}
 };
 
+//! Every list element and string byte takes at least one byte of input, so no size that is declared in 'bytes' bytes of
+//! Thrift data can exceed 'bytes'. Without limits, a few bytes can request an allocation of many gigabytes
+template <class PROTOCOL>
+void SetThriftSizeLimits(PROTOCOL &protocol, idx_t bytes) {
+	auto limit = NumericCast<int32_t>(MinValue<idx_t>(bytes, NumericLimits<int32_t>::Maximum()));
+	protocol.setContainerSizeLimit(limit);
+	protocol.setStringSizeLimit(limit);
+}
+
 class ThriftFileTransport : public duckdb_apache::thrift::transport::TVirtualTransport<ThriftFileTransport> {
 public:
 	static constexpr uint64_t PREFETCH_FALLBACK_BUFFERSIZE = 1000000;

@@ -1,4 +1,5 @@
 #include "parquet_crypto.hpp"
+#include "thrift_tools.hpp"
 
 #include <string.h>
 #include <memory>
@@ -322,8 +323,13 @@ public:
 		return ParquetCrypto::LENGTH_BYTES + total_bytes;
 	}
 
-	AllocatedData ReadAll() {
+	//! 'available' is the number of bytes left to read, which bounds the length that the module declares
+	AllocatedData ReadAll(idx_t available) {
 		D_ASSERT(transport_remaining == total_bytes - ParquetCrypto::NONCE_BYTES);
+		if (transport_remaining > available) {
+			throw DataCorruptionException("Encrypted Parquet module of %u bytes extends past the end of the file",
+			                              total_bytes);
+		}
 		auto result = Allocator::DefaultAllocator().Allocate(transport_remaining - ParquetCrypto::TAG_BYTES);
 		read_virt(result.get(), transport_remaining - ParquetCrypto::TAG_BYTES);
 		Finalize();
@@ -417,8 +423,10 @@ uint32_t ParquetCrypto::Read(TBase &object, TProtocol &iprot, const string &key,
 	auto &dtrans = reinterpret_cast<DecryptionTransport &>(*dprot->getTransport());
 
 	// We have to read the whole thing otherwise thrift throws an error before we realize we're decryption is wrong
-	auto all = dtrans.ReadAll();
+	auto &file_transport = reinterpret_cast<ThriftFileTransport &>(*iprot.getTransport());
+	auto all = dtrans.ReadAll(file_transport.GetSize() - file_transport.GetLocation());
 	TCompactProtocolFactoryT<SimpleReadTransport> tsimple_proto_factory;
+	SetThriftSizeLimits(tsimple_proto_factory, all.GetSize());
 	auto simple_prot =
 	    tsimple_proto_factory.getProtocol(duckdb_base_std::make_shared<SimpleReadTransport>(all.get(), all.GetSize()));
 

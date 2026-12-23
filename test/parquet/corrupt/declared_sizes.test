@@ -1,0 +1,45 @@
+# name: test/parquet/corrupt/declared_sizes.test
+# description: Reject Parquet strings, lists and encrypted modules that declare more than the bytes holding them
+# group: [corrupt]
+
+require parquet
+
+require noforcestorage
+
+# a 44 byte file that declares a string of 2 GB
+statement error
+SELECT * FROM read_parquet('{DATA_DIR}/parquet-testing/corrupt/footer_huge_string.parquet');
+----
+Exceeded size limit
+
+# The page index files are written by DuckDB, with the start of one index replaced by the header of a list: one of
+# 10000 elements, more than the index has bytes but fewer than the file, and one of 2^31 - 1 elements.
+statement error
+SELECT * FROM parquet_page_index('{DATA_DIR}/parquet-testing/corrupt/huge_column_index.parquet');
+----
+Exceeded size limit
+
+statement error
+SELECT * FROM parquet_page_index('{DATA_DIR}/parquet-testing/corrupt/huge_offset_index.parquet');
+----
+Exceeded size limit
+
+# a scan reads without an index that it cannot parse
+query II
+SELECT count(*), sum(id) FROM read_parquet('{DATA_DIR}/parquet-testing/corrupt/huge_column_index.parquet') WHERE id BETWEEN 2000 AND 2001;
+----
+2	4001
+
+query II
+SELECT count(*), sum(id) FROM read_parquet('{DATA_DIR}/parquet-testing/corrupt/huge_offset_index.parquet') WHERE id BETWEEN 2000 AND 2001;
+----
+2	4001
+
+statement ok
+PRAGMA add_parquet_key('declared_sizes_key', '0123456789abcdef');
+
+# the encrypted footer is a module that declares 4 GB
+statement error
+SELECT * FROM read_parquet('{DATA_DIR}/parquet-testing/corrupt/encrypted_module_too_long.parquet', encryption_config={footer_key: 'declared_sizes_key'});
+----
+extends past the end of the file

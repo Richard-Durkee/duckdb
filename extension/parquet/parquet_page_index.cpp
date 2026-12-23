@@ -29,14 +29,24 @@ static void ValidateIndexLocation(const ThriftFileTransport &transport, int64_t 
 	}
 }
 
+//! Reads an index of which the location has been validated
+static void ReadIndex(duckdb_apache::thrift::protocol::TProtocol &protocol, int64_t offset, int32_t length,
+                      duckdb_apache::thrift::TBase &result) {
+	auto transport = std::static_pointer_cast<ThriftFileTransport>(protocol.getTransport());
+	transport->SetLocation(NumericCast<idx_t>(offset));
+	// a protocol of its own, as the index bounds what it can declare far more tightly than the file does
+	duckdb_apache::thrift::protocol::TCompactProtocolT<ThriftFileTransport> index_protocol(std::move(transport));
+	SetThriftSizeLimits(index_protocol, NumericCast<idx_t>(length));
+	result.read(&index_protocol);
+}
+
 void ParquetPageIndexUtils::ReadColumnIndex(duckdb_apache::thrift::protocol::TProtocol &protocol,
                                             const duckdb_parquet::ColumnChunk &column_chunk,
                                             duckdb_parquet::ColumnIndex &result) {
 	D_ASSERT(HasColumnIndex(column_chunk));
 	auto &transport = reinterpret_cast<ThriftFileTransport &>(*protocol.getTransport());
 	ValidateIndexLocation(transport, column_chunk.column_index_offset, column_chunk.column_index_length, "ColumnIndex");
-	transport.SetLocation(NumericCast<idx_t>(column_chunk.column_index_offset));
-	result.read(&protocol);
+	ReadIndex(protocol, column_chunk.column_index_offset, column_chunk.column_index_length, result);
 }
 
 void ParquetPageIndexUtils::ReadOffsetIndex(duckdb_apache::thrift::protocol::TProtocol &protocol,
@@ -45,8 +55,7 @@ void ParquetPageIndexUtils::ReadOffsetIndex(duckdb_apache::thrift::protocol::TPr
 	D_ASSERT(HasOffsetIndex(column_chunk));
 	auto &transport = reinterpret_cast<ThriftFileTransport &>(*protocol.getTransport());
 	ValidateIndexLocation(transport, column_chunk.offset_index_offset, column_chunk.offset_index_length, "OffsetIndex");
-	transport.SetLocation(NumericCast<idx_t>(column_chunk.offset_index_offset));
-	result.read(&protocol);
+	ReadIndex(protocol, column_chunk.offset_index_offset, column_chunk.offset_index_length, result);
 }
 
 bool ParquetPageIndexUtils::OffsetIndexIsValid(const duckdb_parquet::OffsetIndex &offset_index,
