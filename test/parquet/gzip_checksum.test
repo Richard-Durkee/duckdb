@@ -5,11 +5,11 @@
 require parquet
 
 statement error
-SELECT sum(i) FROM '{DATA_DIR}/parquet-testing/gzip_checksum/gzip_checksum_bad_crc.parquet';
+SELECT sum(i) FROM '{DATA_DIR}/parquet-testing/corrupt/gzip_checksum_bad_crc.parquet';
 ----
 <REGEX>:Invalid Input Error: Failed to read file .*: Failed to decompress GZIP block: incorrect data checksum.*
 
 statement error
-SELECT sum(i) FROM '{DATA_DIR}/parquet-testing/gzip_checksum/gzip_checksum_bad_size.parquet';
+SELECT sum(i) FROM '{DATA_DIR}/parquet-testing/corrupt/gzip_checksum_bad_size.parquet';
 ----
 <REGEX>:Invalid Input Error: Failed to read file .*: Failed to decompress GZIP block: incorrect length check.*
