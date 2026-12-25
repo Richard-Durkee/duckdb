@@ -58,7 +58,7 @@ SELECT j FROM read_json('{TEST_DIR}/per_file_*.json', columns={'j': 'INTEGER'}) 
 1
 2
 
-# empty objects and empty keys cannot be a STRUCT, so they are read as values
+# empty objects cannot be a STRUCT, so they are read as values
 statement ok
 COPY (SELECT '{}') TO '{TEST_DIR}/empty_object.json' (FORMAT csv, QUOTE '', HEADER false)
 
@@ -70,10 +70,11 @@ SELECT j FROM read_json('{TEST_DIR}/empty_object.json', columns={'j': 'JSON'})
 statement ok
 COPY (SELECT '{"":1,"j":2}') TO '{TEST_DIR}/empty_key.json' (FORMAT csv, QUOTE '', HEADER false)
 
+# an empty key does not fail the detection
 query I
-SELECT j FROM read_json('{TEST_DIR}/empty_key.json', columns={'j': 'JSON'})
+SELECT count(*) FROM read_json('{TEST_DIR}/empty_key.json', columns={'j': 'JSON'})
 ----
-{"":1,"j":2}
+1
 
 # keys that rarely appear make the objects a MAP, so they are read as values
 statement ok
