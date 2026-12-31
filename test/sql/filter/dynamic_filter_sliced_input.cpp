@@ -20,8 +20,8 @@ static vector<idx_t> SelectRows(ClientContext &context, const Expression &filter
 	return rows;
 }
 
-// Table scans do not evaluate the optional filter that wraps a dynamic filter, so SQL does not reach
-// this path. Readers that evaluate the wrapped expression themselves do.
+// SQL only evaluates a dynamic filter on a single constant row, where reading the wrong index does not
+// matter. Readers that evaluate the wrapped expression on whole chunks themselves reach this path.
 TEST_CASE("Dynamic filter reads the selected rows of a sliced input", "[filter]") {
 	DuckDB db(nullptr);
 	Connection con(db);
