@@ -9,6 +9,9 @@
 
 using namespace duckdb;
 
+// The chunks below need more rows than the smallest vector sizes hold.
+#if STANDARD_VECTOR_SIZE >= 512
+
 static vector<idx_t> SelectRows(ClientContext &context, const Expression &filter, DataChunk &chunk) {
 	ExpressionExecutor executor(context, filter);
 	SelectionVector sel(STANDARD_VECTOR_SIZE);
@@ -66,3 +69,5 @@ TEST_CASE("Dynamic filter reads the selected rows of a sliced input", "[filter]"
 		REQUIRE(rows == vector<idx_t> {0, 1, 3, 4});
 	}
 }
+
+#endif
